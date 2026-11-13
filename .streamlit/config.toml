@@ -1,0 +1,25 @@
+[theme]
+base = "dark"
+primaryColor = "#7C6CFF"
+backgroundColor = "#0B0D12"
+secondaryBackgroundColor = "#151922"
+textColor = "#E6E8EE"
+borderColor = "#262B36"
+dataframeBorderColor = "#20242E"
+dataframeHeaderBackgroundColor = "#11141B"
+baseRadius = "0.6rem"
+showSidebarBorder = true
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+headingFont = "Space Grotesk:https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&display=swap, sans-serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, monospace"
+headingFontWeights = [700, 600, 600]
+
+[theme.sidebar]
+backgroundColor = "#0F1218"
+secondaryBackgroundColor = "#181C25"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

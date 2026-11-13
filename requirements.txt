@@ -1,0 +1,8 @@
+streamlit>=1.50
+pandas>=2.1
+numpy>=1.26
+scipy>=1.11
+altair>=5
+requests>=2.31
+nba_api>=1.10
+tzdata
