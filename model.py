@@ -12,6 +12,10 @@ Method (v1):
   5. A distribution turns mean + spread into probabilities: negative binomial for
      low, lumpy counts (threes, blocks, steals...), a normal curve otherwise.
   6. Probabilities are shrunk toward 50%, because simple models are overconfident.
+  7. If sportsbook odds are loaded, each book's vig-free price is turned into the
+     projection it implies (using this player's spread), the books' consensus is
+     read off at the PrizePicks line, and that is blended with the model
+     (default 70% books / 30% model).
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy import optimize
 from scipy import stats as st
 
 import config
@@ -36,6 +41,7 @@ class Settings:
     shrink: float = config.SHRINK
     prev_season_weight: float = config.PREV_SEASON_WEIGHT
     line_weight: float = config.LINE_WEIGHT
+    book_weight: float = config.BOOK_WEIGHT
     max_games: int = 60
 
 
@@ -150,6 +156,53 @@ def shrink(p: float, amount: float) -> float:
     return 0.5 + (p - 0.5) * (1 - amount)
 
 
+# ---------------------------------------------------------------- sportsbook market
+def _with_mean(base: Projection, mean: float) -> Projection:
+    """Same shape as the player's projection, different average. Count stats keep
+    their variance-to-mean ratio; others keep their spread."""
+    if base.count_model:
+        ratio = max(base.sd ** 2 / max(base.mean, 1e-3), 1.0)
+        sd = math.sqrt(ratio * max(mean, 1e-3))
+    else:
+        sd = base.sd
+    return Projection(mean=max(mean, 1e-3), sd=sd, minutes=base.minutes,
+                      games=base.games, count_model=base.count_model)
+
+
+def cond_over(p: Projection, line: float) -> float:
+    o, u, _ = probabilities(p, line)
+    return o / max(o + u, 1e-9)
+
+
+def implied_mean(base: Projection, line: float, p_over: float) -> float:
+    """The average that makes P(over line) equal the book's fair price."""
+    p_over = min(max(p_over, 0.02), 0.98)
+    f = lambda m: cond_over(_with_mean(base, m), line) - p_over
+    span = 6 * max(base.sd, 1.0) + 2
+    lo, hi = max(1e-3, line - span), line + span
+    if f(lo) * f(hi) > 0:
+        return lo if f(lo) > 0 else hi
+    return optimize.brentq(f, lo, hi, xtol=1e-3)
+
+
+def market_view(quotes: pd.DataFrame, base: Projection | None, line: float) -> dict | None:
+    """Books' consensus P(over) at the PrizePicks line."""
+    if quotes is None or quotes.empty:
+        return None
+    books = quotes["book"].nunique()
+    book_line = float(quotes["point"].median())
+    if base is None:
+        same = quotes[quotes["point"] == line]
+        if same.empty:
+            return None
+        return {"p_over": float(same["p_over"].median()), "book_line": book_line,
+                "books": books, "book_proj": None}
+    means = [implied_mean(base, q.point, q.p_over) for q in quotes.itertuples()]
+    mkt = float(np.median(means))
+    return {"p_over": cond_over(_with_mean(base, mkt), line), "book_line": book_line,
+            "books": books, "book_proj": mkt}
+
+
 def hit_rate(values: pd.Series, line: float, side: str) -> float | None:
     if values.empty:
         return None
@@ -168,10 +221,14 @@ def game_date_et(start_time) -> str:
         return pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
 
 
-def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings) -> pd.DataFrame:
-    """Score every line. One row per line, with the better side chosen."""
+def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
+                   quotes: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Score every line. One row per line, with the better side chosen.
+    quotes: vig-free sportsbook quotes (odds.fair_quotes), optional."""
     out = []
     cache: dict[str, pd.DataFrame] = {}
+    by_player = ({k: g for k, g in quotes.groupby(["player_key", "stat"])}
+                 if quotes is not None and not quotes.empty else {})
     for row in lines.itertuples(index=False):
         rec = {
             "player": row.player, "team": row.team, "stat": row.stat, "line": row.line,
@@ -185,34 +242,53 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings) -> pd.D
         if row.player not in cache:
             cache[row.player] = player_logs(logs, row.player)
         pl = cache[row.player]
+        proj = None
         if pl.empty:
             rec["note"] = "player not found in game logs"
-            out.append(rec)
-            continue
-        if not rec["team"]:
-            rec["team"] = pl.iloc[0]["TEAM_ABBREVIATION"]
-        proj = project(pl, row.stat, s)
-        if proj is None:
-            rec["note"] = f"fewer than {s.min_games} games"
+        else:
+            if not rec["team"]:
+                rec["team"] = pl.iloc[0]["TEAM_ABBREVIATION"]
+            proj = project(pl, row.stat, s)
+            if proj is None:
+                rec["note"] = f"fewer than {s.min_games} games"
+        mkt = market_view(by_player.get((name_key(row.player), row.stat)), proj, row.line)
+
+        if proj is None and mkt is None:
             out.append(rec)
             continue
 
-        side, prob, p_push = side_probability(proj, row.line, s)
-
-        vals = stat_values(pl, row.stat)
+        model_over = None
+        if proj is not None:
+            m_side, m_prob, p_push = side_probability(proj, row.line, s)
+            model_over = m_prob if m_side == "more" else 1 - m_prob
+            rec.update({
+                "player_id": int(pl.iloc[0]["PLAYER_ID"]),
+                "projection": round(proj.mean, 1), "sd": round(proj.sd, 1),
+                "proj_min": round(proj.minutes, 1), "games": proj.games,
+                "p_push": round(p_push, 3),
+            })
+        if mkt is not None and model_over is not None:
+            over = s.book_weight * mkt["p_over"] + (1 - s.book_weight) * model_over
+        elif mkt is not None:
+            over = mkt["p_over"]
+            rec["note"] = "books only (not enough games for the model)"
+        else:
+            over = model_over
+        side = "more" if over >= 0.5 else "less"
+        pick = lambda p: None if p is None else (p if side == "more" else 1 - p)
         rec.update({
-            "player_id": int(pl.iloc[0]["PLAYER_ID"]),
-            "projection": round(proj.mean, 1),
-            "sd": round(proj.sd, 1),
-            "proj_min": round(proj.minutes, 1),
-            "games": proj.games,
             "side": side,
-            "prob": round(prob, 4),
-            "p_push": round(p_push, 3),
-            "hit_l10": hit_rate(vals.head(10), row.line, side),
-            "hit_season": hit_rate(vals[pl["SEASON_YEAR"] == pl.iloc[0]["SEASON_YEAR"]],
-                                   row.line, side),
+            "prob": round(pick(over), 4),
+            "p_model": None if model_over is None else round(pick(model_over), 4),
+            "p_book": None if mkt is None else round(pick(mkt["p_over"]), 4),
+            "book_line": None if mkt is None else mkt["book_line"],
+            "books": 0 if mkt is None else mkt["books"],
         })
+        if not pl.empty:
+            vals = stat_values(pl, row.stat)
+            rec["hit_l10"] = hit_rate(vals.head(10), row.line, side)
+            rec["hit_season"] = hit_rate(
+                vals[pl["SEASON_YEAR"] == pl.iloc[0]["SEASON_YEAR"]], row.line, side)
         out.append(rec)
     df = pd.DataFrame(out)
     if "prob" in df.columns:

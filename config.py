@@ -7,18 +7,20 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "nba.db"
 
-# Standard PrizePicks Player Pick payouts (multiplier of entry fee).
-# These vary by state and change over time: check your entry screen.
+# Standard PrizePicks Player Pick payouts (multiplier of entry fee), from PrizePicks'
+# official chart, last updated Sept. 18, 2026. They can vary by state and change over
+# time: check your entry screen. Demons, goblins and correlated picks pay differently.
 POWER_PAYOUTS = {
     2: {2: 3.0},
-    3: {3: 5.0},
+    3: {3: 6.0},
     4: {4: 10.0},
     5: {5: 20.0},
     6: {6: 37.5},
 }
 FLEX_PAYOUTS = {
-    3: {3: 2.25, 2: 1.25},
-    4: {4: 5.0, 3: 1.5},
+    2: {2: 2.0, 1: 0.5},
+    3: {3: 3.0, 2: 1.0},
+    4: {4: 6.0, 3: 1.5},
     5: {5: 10.0, 4: 2.0, 3: 0.4},
     6: {6: 25.0, 5: 2.0, 4: 0.4},
 }
@@ -64,3 +66,4 @@ MIN_GAMES = 8             # skip players with fewer games than this
 PREV_SEASON_WEIGHT = 0.25 # last season's games count 1/4 as much (roles change)
 LINE_WEIGHT = 0.50        # blend the projection halfway toward the PrizePicks line
 SHRINK = 0.20             # then pull probabilities 20% back toward 50%
+BOOK_WEIGHT = 0.70        # when sportsbook odds exist: 70% books, 30% model

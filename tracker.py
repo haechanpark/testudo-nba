@@ -8,6 +8,7 @@ import json
 import pandas as pd
 
 from data import connect, name_key
+from lineups import max_payout, payout_label
 from model import stat_values
 
 SCHEMA = """
@@ -24,6 +25,9 @@ CREATE TABLE IF NOT EXISTS lineup_legs (
 
 def _init(con):
     con.executescript(SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(lineup_legs)")}
+    if "p_book" not in cols:   # added with sportsbook odds
+        con.execute("ALTER TABLE lineup_legs ADD COLUMN p_book REAL")
 
 
 def _leg_key(player, stat, line, side, game_date) -> tuple:
@@ -87,10 +91,13 @@ def save_lineups(lineups, entry: str, payouts: dict, stake: float) -> tuple[int,
             )
             lid = cur.lastrowid
             for leg in lu.legs.itertuples(index=False):
+                p_book = getattr(leg, "p_book", None)
                 con.execute(
-                    "INSERT INTO lineup_legs VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO lineup_legs (lineup_id, player, team, stat, line, side, "
+                    "prob, game_date, p_book) VALUES (?,?,?,?,?,?,?,?,?)",
                     (lid, leg.player, leg.team, leg.stat, float(leg.line), leg.side,
-                     float(leg.prob), leg.game_date),
+                     float(leg.prob), leg.game_date,
+                     None if p_book is None or pd.isna(p_book) else float(p_book)),
                 )
     return saved, skipped
 
@@ -154,7 +161,8 @@ def grade_lineups(lineups: pd.DataFrame, graded_legs: pd.DataFrame) -> pd.DataFr
                 ret = lu.stake * payouts.get(hits, 0.0)
         rows.append({
             "id": lu.id, "day": legs["game_date"].min() if not legs.empty else lu.saved_at[:10],
-            "saved_at": lu.saved_at, "entry": lu.entry, "stake": lu.stake,
+            "saved_at": lu.saved_at, "entry": lu.entry, "payout": payout_label(payouts),
+            "stake": lu.stake, "to_win": lu.stake * max_payout(payouts),
             "model_ev": lu.model_ev, "result": status, "returned": ret,
             "profit": (ret - lu.stake) if ret is not None else None,
             "legs": "  ·  ".join(
