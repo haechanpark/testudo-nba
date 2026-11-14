@@ -21,6 +21,7 @@ Method (v1):
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,23 +46,54 @@ class Settings:
     max_games: int = 60
 
 
+def _numeric(col: pd.Series) -> np.ndarray:
+    """Column as floats with missing values as 0 (box score columns are already numeric,
+    so this is usually a straight copy)."""
+    if pd.api.types.is_numeric_dtype(col):
+        arr = col.to_numpy(dtype=float, na_value=np.nan)
+    else:
+        arr = pd.to_numeric(col, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    return np.nan_to_num(arr, nan=0.0)
+
+
 def stat_values(logs: pd.DataFrame, stat: str) -> pd.Series:
-    weights = STAT_MAP[stat]
-    total = pd.Series(0.0, index=logs.index)
-    for col, w in weights.items():
-        total = total + pd.to_numeric(logs[col], errors="coerce").fillna(0) * w
-    return total
+    total = np.zeros(len(logs))
+    for col, w in STAT_MAP[stat].items():
+        total = total + _numeric(logs[col]) * w
+    return pd.Series(total, index=logs.index)
+
+
+# Row positions of each player's games, built once per logs table. Rating a board looks up
+# hundreds of players; scanning all ~30,000 rows for each one was most of the cost.
+# Each player's finished table is kept too, since the same player is looked up for
+# several stats and again for the injury burden charts.
+_GROUPS: tuple = (None, {}, {})
+
+
+def _player_cache(logs: pd.DataFrame) -> tuple[dict, dict]:
+    global _GROUPS
+    ref, rows, frames = _GROUPS
+    if ref is None or ref() is not logs:
+        rows, frames = logs.groupby("NAME_KEY", sort=False).indices, {}
+        _GROUPS = (weakref.ref(logs), rows, frames)
+    return rows, frames
 
 
 def player_logs(logs: pd.DataFrame, player: str) -> pd.DataFrame:
     """A player's games, most recent first, excluding games they didn't play."""
     key = name_key(player)
-    df = logs[logs["NAME_KEY"] == key].copy()
-    if df.empty:
-        return df
-    df["MIN"] = pd.to_numeric(df["MIN"], errors="coerce").fillna(0)
-    df = df[df["MIN"] > 0]
-    return df.sort_values("GAME_DATE", ascending=False).reset_index(drop=True)
+    rows, frames = _player_cache(logs)
+    if key not in frames:
+        idx = rows.get(key)
+        if idx is None:
+            df = logs.iloc[0:0].copy()
+        else:
+            df = logs.iloc[np.sort(idx)].copy()
+            df["MIN"] = pd.to_numeric(df["MIN"], errors="coerce").fillna(0)
+            df = df[df["MIN"] > 0]
+            df = df.sort_values("GAME_DATE", ascending=False).reset_index(drop=True)
+        frames[key] = df
+    return frames[key].copy()   # a copy, so callers can't change the cached table
 
 
 def _decay(n: int, half_life: float) -> np.ndarray:
@@ -78,7 +110,9 @@ class Projection:
 
 
 def project(plogs: pd.DataFrame, stat: str, s: Settings,
-            minutes_override: float | None = None) -> Projection | None:
+            minutes_override: float | None = None, with_weights: bool = False):
+    """Projection for one stat. with_weights=True also returns (rows used,
+    production weights, minutes weights) for the injury adjustment."""
     df = plogs.head(s.max_games)
     if len(df) < s.min_games:
         return None
@@ -103,13 +137,26 @@ def project(plogs: pd.DataFrame, stat: str, s: Settings,
     n_eff = np.sum(w) ** 2 / np.sum(w ** 2)
     var = var * n_eff / max(n_eff - 1, 1)      # unbiased-ish
     var = var + var / n_eff                    # uncertainty in the mean itself
-    return Projection(
+    proj = Projection(
         mean=mean,
         sd=math.sqrt(max(var, 1e-6)),
         minutes=proj_min,
         games=int(len(df)),
         count_model=stat in COUNT_STATS,
     )
+    if with_weights:
+        w_full = _decay(len(df), s.half_life) * season_w * keep
+        return proj, df, w_full, mw
+    return proj
+
+
+def apply_adjustment(p: Projection, mean_delta: float, min_delta: float) -> Projection:
+    """Shift a projection for teammates being out; spread grows with the average."""
+    new_mean = max(p.mean + mean_delta, 0.05)
+    ratio = math.sqrt(new_mean / max(p.mean, 0.05))
+    return Projection(mean=new_mean, sd=p.sd * min(max(ratio, 0.8), 1.3),
+                      minutes=min(p.minutes + min_delta, 42.0), games=p.games,
+                      count_model=p.count_model)
 
 
 def probabilities(p: Projection, line: float) -> tuple[float, float, float]:
@@ -222,9 +269,13 @@ def game_date_et(start_time) -> str:
 
 
 def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
-                   quotes: pd.DataFrame | None = None) -> pd.DataFrame:
+                   quotes: pd.DataFrame | None = None, status: dict | None = None,
+                   adjuster=None) -> pd.DataFrame:
     """Score every line. One row per line, with the better side chosen.
-    quotes: vig-free sportsbook quotes (odds.fair_quotes), optional."""
+    quotes:   vig-free sportsbook quotes (odds.fair_quotes), optional.
+    status:   {player_key: 'out' | 'questionable'} from the injury report, optional.
+    adjuster: adjust.InjuryAdjuster for teammates who are out, optional."""
+    status = status or {}
     out = []
     cache: dict[str, pd.DataFrame] = {}
     by_player = ({k: g for k, g in quotes.groupby(["player_key", "stat"])}
@@ -239,6 +290,13 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
             rec["note"] = "stat not supported"
             out.append(rec)
             continue
+        inj = status.get(name_key(row.player))
+        if inj == "out":
+            rec["note"] = "OUT on the injury report"
+            rec["injury"] = "OUT"
+            out.append(rec)
+            continue
+        rec["injury"] = "GTD" if inj == "questionable" else ""
         if row.player not in cache:
             cache[row.player] = player_logs(logs, row.player)
         pl = cache[row.player]
@@ -248,9 +306,18 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
         else:
             if not rec["team"]:
                 rec["team"] = pl.iloc[0]["TEAM_ABBREVIATION"]
-            proj = project(pl, row.stat, s)
-            if proj is None:
+            got = project(pl, row.stat, s, with_weights=True)
+            if got is None:
                 rec["note"] = f"fewer than {s.min_games} games"
+            else:
+                proj, used, w_stat, w_min = got
+                if adjuster is not None:
+                    adj = adjuster.adjust(row.player, used, row.stat, w_stat, w_min,
+                                          base_mean=proj.mean)
+                    if adj.mean_delta or adj.min_delta:
+                        proj = apply_adjustment(proj, adj.mean_delta, adj.min_delta)
+                    rec["inj_adj"] = round(adj.mean_delta, 1) if adj.reasons else None
+                    rec["inj_note"] = adj.text
         mkt = market_view(by_player.get((name_key(row.player), row.stat)), proj, row.line)
 
         if proj is None and mkt is None:

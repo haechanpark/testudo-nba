@@ -27,7 +27,9 @@ codeFont = "Geist:https://fonts.googleapis.com/css2?family=Geist:wght@400;500;60
 headingFontWeights = [700, 600, 600]
 
 [theme.sidebar]
-backgroundColor = "#0C0F15"
+# same as the main background; the sidebar border line is the only divider
+# (was #0C0F15, a shade lighter)
+backgroundColor = "#090B10"
 secondaryBackgroundColor = "#151A23"
 
 [client]
@@ -35,3 +37,8 @@ toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false
+
+# The app never uses "magic" (bare values written to the page), and scanning the
+# script for it costs ~0.1-0.25 s on every rerun.
+[runner]
+magicEnabled = false

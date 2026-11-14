@@ -4,10 +4,11 @@ the model's probabilities match reality (calibration)."""
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import pandas as pd
 
-from data import connect, name_key
+from data import connect, logs_last_updated, name_key
 from lineups import max_payout, payout_label
 from model import stat_values
 
@@ -110,20 +111,43 @@ def load_history() -> tuple[pd.DataFrame, pd.DataFrame]:
     return lineups, legs
 
 
+def day_complete(day: str, logs: pd.DataFrame, updated: str | None = None) -> bool:
+    """True once every game that day is over and the downloaded stats show it.
+
+    Games are over by 3 AM Eastern the next morning. The stats must also have been
+    downloaded after that (or already include a later day): stats fetched while a
+    late game was still on would otherwise make its players look like they didn't play.
+    """
+    if logs.empty or logs["GAME_DATE"].max() < day:
+        return False
+    over = pd.Timestamp(day).tz_localize("America/New_York") + pd.Timedelta(hours=27)
+    if pd.Timestamp.now(tz="America/New_York") < over:
+        return False
+    if logs["GAME_DATE"].max() > day:
+        return True
+    updated = updated if updated is not None else logs_last_updated()
+    if not updated:
+        return False
+    local = datetime.now().astimezone().tzinfo        # the time is saved in local time
+    return pd.Timestamp(updated).tz_localize(local) >= over
+
+
 def grade_legs(legs: pd.DataFrame, logs: pd.DataFrame) -> pd.DataFrame:
-    """Add actual, result ('hit', 'miss', 'push', 'dnp', 'pending')."""
+    """Add actual, result ('hit', 'miss', 'push', 'dnp', 'pending').
+
+    A leg with no box score is 'pending' until its day is complete, then 'dnp'."""
     legs = legs.copy()
     if legs.empty:
         legs["actual"], legs["result"] = [], []
         return legs
-    latest = logs["GAME_DATE"].max() if not logs.empty else ""
+    updated = logs_last_updated()
+    complete = {d: day_complete(d, logs, updated) for d in legs["game_date"].unique()}
     actuals, results = [], []
     for leg in legs.itertuples(index=False):
         g = logs[(logs["NAME_KEY"] == name_key(leg.player)) & (logs["GAME_DATE"] == leg.game_date)]
         if g.empty:
             actuals.append(None)
-            # if logs already cover later dates, the player didn't play
-            results.append("dnp" if latest and latest > leg.game_date else "pending")
+            results.append("dnp" if complete.get(leg.game_date) else "pending")
             continue
         val = float(stat_values(g, leg.stat).iloc[0])
         actuals.append(val)
@@ -138,32 +162,66 @@ def grade_legs(legs: pd.DataFrame, logs: pd.DataFrame) -> pd.DataFrame:
     return legs
 
 
-def grade_lineups(lineups: pd.DataFrame, graded_legs: pd.DataFrame) -> pd.DataFrame:
-    """Payout per lineup. DNPs/pushes drop the lineup down one size, like PrizePicks."""
+def reduced_payouts(entry: str, n_live: int, power: dict, flex: dict) -> dict | None:
+    """Payout table after pushes/DNPs remove legs, as PrizePicks does: the entry drops
+    to the same type with fewer picks (a 6-pick Power with 2 pushes pays as a 4-pick
+    Power). A Flex size that doesn't exist falls back to Power of that size. Fewer
+    than 2 legs left (or no table for that size) = refund."""
+    if n_live < 2:
+        return None
+    tables = (flex, power) if "flex" in entry.lower() else (power,)
+    for table in tables:
+        if table and n_live in table:
+            return {int(k): float(v) for k, v in table[n_live].items()}
+    return None
+
+
+def grade_lineups(lineups: pd.DataFrame, graded_legs: pd.DataFrame,
+                  power: dict | None = None, flex: dict | None = None) -> pd.DataFrame:
+    """Payout per lineup, graded the way PrizePicks settles it.
+
+    Pushes and DNPs are removed and the entry is paid at the smaller size from the
+    payout tables (power/flex, from Settings); if fewer than 2 legs remain the stake
+    is refunded. A lineup is 'pending' only while one of its legs' days is unfinished.
+    """
     rows = []
     for lu in lineups.itertuples(index=False):
         legs = graded_legs[graded_legs["lineup_id"] == lu.id]
         res = legs["result"].tolist()
         payouts = {int(k): v for k, v in json.loads(lu.payouts).items()}
+        n_orig = len(res)
+        hits = n_live = None
         if "pending" in res:
             status, ret = "pending", None
         else:
             live = [r for r in res if r in ("hit", "miss")]
-            hits = live.count("hit")
-            n_orig = len(res)
-            if len(live) < n_orig:
-                status = f"{hits}/{len(live)} (reduced)"
-                # approximate: power plays pay the smaller-size power payout; we
-                # don't know every reverted flex table, so flag it for manual check
-                ret = None
-            else:
+            hits, n_live = live.count("hit"), len(live)
+            voids = n_orig - n_live
+            if voids == 0:
                 status = f"{hits}/{n_orig}"
                 ret = lu.stake * payouts.get(hits, 0.0)
+            else:
+                why = []
+                for kind, label in (("push", "push"), ("dnp", "DNP")):
+                    k = res.count(kind)
+                    if k:
+                        why.append(f"{k} {label}{'es' if label == 'push' and k > 1 else ''}"
+                                   f"{'s' if label == 'DNP' and k > 1 else ''}")
+                table = reduced_payouts(lu.entry, n_live, power or {}, flex or {})
+                if table is None:
+                    status = f"refunded ({', '.join(why)})"
+                    ret = float(lu.stake)
+                else:
+                    kind = "Flex" if "flex" in lu.entry.lower() and flex and n_live in flex \
+                        else "Power"
+                    status = f"{hits}/{n_live} as {n_live}-pick {kind} ({', '.join(why)})"
+                    ret = lu.stake * table.get(hits, 0.0)
         rows.append({
             "id": lu.id, "day": legs["game_date"].min() if not legs.empty else lu.saved_at[:10],
             "saved_at": lu.saved_at, "entry": lu.entry, "payout": payout_label(payouts),
             "stake": lu.stake, "to_win": lu.stake * max_payout(payouts),
             "model_ev": lu.model_ev, "result": status, "returned": ret,
+            "hits": hits, "decided": n_live,
             "profit": (ret - lu.stake) if ret is not None else None,
             "legs": "  ·  ".join(
                 f"{r.player} {r.side} {r.line:g} {r.stat}"

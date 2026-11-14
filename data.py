@@ -88,7 +88,43 @@ def update_game_logs(seasons: list[str] | None = None, include_playoffs: bool = 
             "INSERT OR REPLACE INTO meta VALUES ('logs_updated', ?)",
             (pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),),
         )
+    # positions are a nice-to-have for injury adjustments; never fail the update over them
+    try:
+        if progress:
+            progress("Downloading player positions...")
+        pos = fetch_positions(seasons[0])
+        with connect() as con:
+            pos.to_sql("player_info", con, if_exists="replace", index=False)
+    except Exception:
+        pass
     return len(new)
+
+
+def fetch_positions(season: str) -> pd.DataFrame:
+    """Listed positions (G, F, C, G-F, F-C...) for every player, in one request."""
+    from nba_api.stats.endpoints import playerindex
+
+    df = playerindex.PlayerIndex(season=season, league_id="00", timeout=60).get_data_frames()[0]
+    cols = {c.upper(): c for c in df.columns}
+    first = df[cols.get("PLAYER_FIRST_NAME", "PLAYER_FIRST_NAME")].astype(str)
+    last = df[cols.get("PLAYER_LAST_NAME", "PLAYER_LAST_NAME")].astype(str)
+    out = pd.DataFrame({
+        "PLAYER_ID": df[cols["PERSON_ID"]],
+        "PLAYER_NAME": (first + " " + last).str.strip(),
+        "POSITION": df[cols["POSITION"]].astype(str),
+    })
+    out["NAME_KEY"] = out["PLAYER_NAME"].map(name_key)
+    return out
+
+
+def load_positions() -> dict[str, str]:
+    """{name_key: position} from the last stats update (empty if never fetched)."""
+    try:
+        with connect() as con:
+            df = pd.read_sql("SELECT NAME_KEY, POSITION FROM player_info", con)
+        return {k: v for k, v in zip(df["NAME_KEY"], df["POSITION"]) if v and v != "None"}
+    except Exception:
+        return {}
 
 
 def load_game_logs() -> pd.DataFrame:

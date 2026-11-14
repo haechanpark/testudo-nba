@@ -11,7 +11,7 @@ from __future__ import annotations
 import pandas as pd
 
 from data import connect, name_key
-from tracker import grade_legs
+from tracker import day_complete, grade_legs
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily_legs (
@@ -74,16 +74,7 @@ def saved_days() -> list[str]:
         return []
 
 
-def day_complete(day: str, logs: pd.DataFrame) -> bool:
-    """True once every game that day is over (3 AM Eastern the next morning) and
-    the downloaded stats include that day."""
-    if logs.empty or logs["GAME_DATE"].max() < day:
-        return False
-    over = pd.Timestamp(day).tz_localize("America/New_York") + pd.Timedelta(hours=27)
-    return pd.Timestamp.now(tz="America/New_York") >= over
-
-
-def load_day(day: str, logs: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+def load_day(day: str, logs: pd.DataFrame, grade=grade_legs) -> tuple[pd.DataFrame, bool]:
     """All saved lines for a day and whether the day is complete.
     result: hit / miss / push / dnp, or pending for every row until the day is done."""
     with connect() as con:
@@ -93,7 +84,7 @@ def load_day(day: str, logs: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
     if df.empty:
         return df, complete
     if complete:
-        df = grade_legs(df, logs)
+        df = grade(df, logs)
         df["result"] = df["result"].replace("pending", "dnp")  # no box score = didn't play
     else:
         df["actual"], df["result"] = None, "pending"
