@@ -440,10 +440,14 @@ with tab_legs:
         quotes = odds_mod.fair_quotes(cached) if not cached.empty else None
 
         f1, f2, f3, f4 = st.columns([2, 1.3, 1.5, 2.5])
-        min_prob = f1.slider("Auto-select legs at or above", 0.50, 0.75,
-                             float(UI.get("min_prob", 0.57)), 0.005,
-                             help="A 4-pick Power needs about 56.2% per leg to break even; "
-                                  "6-pick Flex about 54.2%.")
+        # top of the range at the far right = no upper limit
+        lo0 = min(max(float(UI.get("min_prob", 0.57)), 0.50), 0.90)
+        hi0 = min(max(float(UI.get("max_prob", 0.90)), lo0), 0.90)
+        min_prob, max_prob = f1.slider(
+            "Auto-select legs rated between", 0.50, 0.90, (lo0, hi0), 0.005,
+            help="A 4-pick Power needs about 56.2% per leg to break even; 6-pick Flex about "
+                 "54.2%. Lower the top to skip legs rated suspiciously high (often missed "
+                 "news); at the far right there's no upper limit.")
         only_std = f2.checkbox("Standard lines only", value=bool(UI.get("only_std", True)),
                                help="Demons and goblins pay differently, so they're skipped.")
         need_books = f3.checkbox("Require sportsbook odds", value=quotes is not None,
@@ -451,6 +455,7 @@ with tab_legs:
                                  help="Only auto-select legs the sportsbooks also price.")
         search = f4.text_input("Filter players or stats", placeholder="e.g. Jokic, Rebounds")
         remember("min_prob", min_prob)
+        remember("max_prob", max_prob)
         remember("only_std", only_std)
 
         use_lines = lines_df[lines_df["odds_type"] == "standard"] if only_std else lines_df
@@ -493,6 +498,8 @@ with tab_legs:
             st.session_state.selected_legs = None
         else:
             auto = rated["prob"] >= min_prob
+            if max_prob < 0.90:
+                auto &= rated["prob"] <= max_prob
             if "injury" in rated:
                 auto &= rated["injury"].fillna("") != "GTD"   # day-to-day: pick by hand
             if need_books:
@@ -597,7 +604,7 @@ with tab_legs:
                                                                 width="small"),
                     "games": st.column_config.NumberColumn("GP", width="small"),
                 },
-                key=f"legs_editor_{len(view)}_{min_prob}_{search}",
+                key=f"legs_editor_{len(view)}_{min_prob}_{max_prob}_{search}",
             )
             # ticks apply to visible rows; hidden (filtered) rows keep the auto-selection
             chosen = base.copy()
@@ -1034,10 +1041,15 @@ with tab_hist:
         day = pd.Timestamp(picked).strftime("%Y-%m-%d")
         hsearch = h2.text_input("Filter players or stats", key="hist_search",
                                 placeholder="e.g. Jokic, Rebounds")
-        min_hist = h3.slider("Count legs rated at or above", 50, 80, 55, 1,
-                             format="%d%%", key="hist_min",
-                             help="Accuracy only counts legs the model rated at least this "
-                                  "likely. Legs below it stay in the table, uncolored.") / 100
+        lo_h, hi_h = h3.slider("Count legs rated between", 50, 90, (55, 90), 1,
+                               format="%d%%", key="hist_range",
+                               help="Accuracy only counts legs the model rated in this range. "
+                                    "Others stay in the table, uncolored. At the far right "
+                                    "there's no upper limit.")
+        min_hist = lo_h / 100
+        max_hist = 1.0 if hi_h >= 90 else hi_h / 100
+        rng = f"{lo_h}%+" if hi_h >= 90 else f"{lo_h}–{hi_h}%"
+        in_range = lambda p: (p >= min_hist) & (p <= max_hist)
         graded, complete = history.load_day(day, logs, grade=lambda d, _l: graded_legs(d))
 
         if graded.empty:
@@ -1045,31 +1057,31 @@ with tab_hist:
                     + ", ".join(nice_day(d) for d in days[:7]) + ("…" if len(days) > 7 else ""))
         else:
             st.markdown(f"#### {nice_day(day)}")
-            counted = graded[graded["prob"] >= min_hist]
+            counted = graded[in_range(graded["prob"])]
             hits, decided = history.accuracy(counted)
             counts = counted["result"].value_counts()
             m = st.columns(4)
             if complete and decided:
-                m[0].metric(f"Accuracy ({min_hist:.0%}+)", f"{hits / decided:.1%}",
-                            help=f"Share of legs rated {min_hist:.0%} or higher that the model "
+                m[0].metric(f"Accuracy ({rng})", f"{hits / decided:.1%}",
+                            help=f"Share of legs rated {rng} that the model "
                                  "got right. Pushes and players who didn't play aren't counted.")
                 m[1].metric("Correct", f"{hits} of {decided}")
                 m[2].metric("Model expected", f"{counted.loc[counted['result'].isin(['hit', 'miss']), 'prob'].mean():.1%}",
                             help="Average probability the model gave those same legs. Accuracy "
                                  "close to this means the model was well calibrated.")
                 m[3].metric("Legs counted", f"{len(counted)} of {len(graded)}",
-                            help=f"Legs rated {min_hist:.0%} or higher, out of all saved legs "
+                            help=f"Legs rated {rng}, out of all saved legs "
                                  "this day.")
                 extra = [f"{counts.get(k, 0)} {label}" for k, label in
                          (("push", "pushes"), ("dnp", "didn't play")) if counts.get(k, 0)]
                 if extra:
                     st.caption(" · ".join(extra) + " (not counted)")
             elif complete:
-                m[0].metric(f"Accuracy ({min_hist:.0%}+)", "–")
+                m[0].metric(f"Accuracy ({rng})", "–")
                 m[1].metric("Legs counted", f"{len(counted)} of {len(graded)}")
-                st.caption(f"No decided legs rated {min_hist:.0%} or higher. Lower the slider.")
+                st.caption(f"No decided legs rated {rng}. Widen the range.")
             else:
-                m[0].metric(f"Accuracy ({min_hist:.0%}+)", "–")
+                m[0].metric(f"Accuracy ({rng})", "–")
                 m[1].metric("Legs counted", f"{len(counted)} of {len(graded)}")
                 st.caption("This day isn't finished. Results appear once the games are over and "
                            "you've clicked **Update NBA stats**.")
@@ -1083,7 +1095,7 @@ with tab_hist:
                          "p_model", "projection", "actual", "result"]].reset_index(drop=True)
 
             def color_row(row):
-                counts_toward = complete and row["prob"] >= min_hist
+                counts_toward = complete and bool(in_range(row["prob"]))
                 style = RESULT_COLORS.get(row["result"], GREY) if counts_toward else GREY
                 return [style] * len(row)
 
@@ -1125,7 +1137,7 @@ with tab_hist:
                 },
             )
             st.caption(f"Green = right, red = wrong, blue = push (landed exactly on the line), among "
-                       f"legs rated {min_hist:.0%}+. Grey = below the slider, not decided yet, or "
+                       f"legs rated {rng}. Grey = outside the range, not decided yet, or "
                        "didn't play. One copy per day: "
                        "re-loading the board updates a pick instead of adding another.")
 
