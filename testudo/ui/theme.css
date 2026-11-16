@@ -1,0 +1,161 @@
+/* Testudo theme: near-black surfaces, hairline borders, one vermilion accent.
+   Colors and fonts that Streamlit itself handles live in .streamlit/config.toml. */
+
+:root {
+  --bg: #090B10;
+  --surface: #0E1219;
+  --surface-2: #131823;
+  --hairline: rgba(255, 255, 255, 0.07);
+  --hairline-strong: rgba(255, 255, 255, 0.12);
+  --text: #F5F7FA;
+  --text-2: #C3CBD8;          /* secondary: captions, labels */
+  --text-3: #8C96A8;          /* tertiary: chip labels, hints */
+  --accent: #FF6B4A;          /* Roman vermilion */
+  --accent-soft: rgba(255, 107, 74, 0.14);
+  --on-accent: #2B0A04;
+  --radius: 12px;
+}
+
+/* ---------------------------------------------------------------- page */
+.block-container { padding-top: 0.6rem; padding-left: 2rem; padding-right: 2rem; max-width: 100%; }
+/* the top bar is see-through and only its buttons take clicks, so the title and tabs
+   can sit higher without being blocked */
+[data-testid="stHeader"] { background: transparent; pointer-events: none; }
+[data-testid="stHeader"] * { pointer-events: auto; }
+.brand { font-family: 'Geist', sans-serif; font-weight: 700; font-size: 1.9rem;
+         letter-spacing: -0.03em; margin: 0 0 0.3rem 0; }
+
+/* numbers line up in columns everywhere */
+body, [data-testid="stMetricValue"], .chip, table { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- text */
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {
+  color: var(--text-2) !important; opacity: 1 !important; }
+[data-testid="stWidgetLabel"] p, [data-testid="stWidgetLabel"] label { color: var(--text) !important; }
+[data-testid="stTooltipIcon"] svg, [data-testid="stTooltipHoverTarget"] svg {
+  color: var(--text-3) !important; stroke: var(--text-3); }
+input::placeholder, textarea::placeholder { color: #7D8798 !important; opacity: 1 !important; }
+h3, h4 { letter-spacing: -0.01em; }
+/* keep disabled controls visibly dimmed */
+label:has(input:disabled) p, label:has(input:disabled) { color: #6F7887 !important; }
+/* a plain label styled like Streamlit's widget labels, for controls laid out in a row */
+.field-label { font-size: 0.875rem; color: var(--text); line-height: 1.6; min-height: 1.5rem;
+               margin-bottom: 0.25rem; }
+.ib-label { font-size: 0.9rem; color: var(--text); font-weight: 600; margin: 0.7rem 0 0.15rem 0; }
+
+/* ---------------------------------------------------------------- tabs */
+[data-baseweb="tab-list"] { gap: 0.35rem; border-bottom: 1px solid var(--hairline); }
+button[data-baseweb="tab"] { padding: 0.55rem 0.7rem; }
+button[data-baseweb="tab"] p { color: #9AA4B4; font-weight: 500; transition: color 0.15s; }
+button[data-baseweb="tab"]:hover p { color: var(--text); }
+button[data-baseweb="tab"][aria-selected="true"] p { color: var(--text) !important; font-weight: 600; }
+[data-baseweb="tab-highlight"] { background-color: var(--accent) !important; height: 2px; }
+[data-baseweb="tab-border"] { display: none; }
+
+/* ---------------------------------------------------------------- surfaces */
+/* metric cards */
+[data-testid="stMetric"] { background: var(--surface); border: 1px solid var(--hairline);
+  border-radius: var(--radius); padding: 0.8rem 1rem 0.75rem 1rem; }
+[data-testid="stMetricLabel"] p { color: var(--text-3) !important; font-size: 0.8rem; font-weight: 500; }
+[data-testid="stMetricValue"] { color: var(--text); font-family: 'Geist', sans-serif;
+  font-weight: 600; letter-spacing: -0.02em; font-size: 1.65rem; }
+/* expanders and bordered containers: one card style */
+[data-testid="stExpander"] details { border: 1px solid var(--hairline); border-radius: var(--radius);
+  background: var(--surface); }
+[data-testid="stExpander"] summary { padding-top: 0.6rem; padding-bottom: 0.6rem; }
+[data-testid="stExpander"] summary p { color: var(--text) !important; font-weight: 500; }
+[data-testid="stExpander"] summary:hover p { color: var(--accent) !important; }
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"]) {
+  border-color: var(--hairline) !important; border-radius: var(--radius) !important; }
+/* tables */
+[data-testid="stDataFrame"], [data-testid="stDataFrameResizable"] { border-radius: 10px; }
+/* pop-outs: wide enough that pasted lines don't wrap */
+[data-testid="stPopoverBody"] { min-width: 420px; border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius); }
+
+/* ---------------------------------------------------------------- inputs */
+[data-baseweb="input"], [data-baseweb="select"] > div, [data-baseweb="textarea"] {
+  background-color: var(--surface) !important; border-color: var(--hairline-strong) !important; }
+[data-baseweb="input"]:focus-within, [data-baseweb="select"] > div:focus-within,
+[data-baseweb="textarea"]:focus-within { border-color: var(--accent) !important; }
+/* multiselect tags: same dark text as the primary buttons */
+[data-testid="stMultiSelectTagsContainer"] > span > span,
+[data-testid="stMultiSelectTagsContainer"] > span > span * { color: var(--on-accent) !important;
+  fill: var(--on-accent) !important; }
+
+/* ---------------------------------------------------------------- buttons */
+/* secondary: a quiet hairline that lights up vermilion on hover */
+button[data-testid="stBaseButton-secondary"], button[data-testid="stPopoverButton"] {
+  border: 1px solid var(--hairline-strong) !important; background-color: var(--surface);
+  border-radius: 10px; transition: border-color 0.15s, background-color 0.15s, color 0.15s; }
+button[data-testid="stBaseButton-secondary"] p, button[data-testid="stPopoverButton"] p {
+  color: #E3E8EF; font-weight: 500; }
+button[data-testid="stBaseButton-secondary"]:hover, button[data-testid="stPopoverButton"]:hover {
+  border-color: var(--accent) !important; background-color: var(--accent-soft); }
+button[data-testid="stBaseButton-secondary"]:hover p, button[data-testid="stPopoverButton"]:hover p {
+  color: var(--accent) !important; }
+button[data-testid="stBaseButton-secondary"]:active { filter: brightness(0.85); }
+/* primary: solid vermilion with dark text, a soft glow on hover */
+button[kind="primary"], button[data-testid="stBaseButton-primary"] {
+  color: var(--on-accent) !important; border-radius: 10px; border: none;
+  background: linear-gradient(180deg, #FF7B5C 0%, #FF6B4A 100%) !important;
+  transition: box-shadow 0.2s, filter 0.15s; }
+button[kind="primary"] p, button[data-testid="stBaseButton-primary"] p {
+  color: var(--on-accent) !important; font-weight: 600; }
+button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover {
+  box-shadow: 0 0 0 1px rgba(255, 107, 74, 0.5), 0 6px 22px rgba(255, 107, 74, 0.28); }
+button[kind="primary"]:active, button[data-testid="stBaseButton-primary"]:active { filter: brightness(0.9); }
+
+/* ---------------------------------------------------------------- status chips & legends */
+.chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.15rem 0 0.6rem 0; cursor: default; }
+.chip { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.22rem 0.65rem;
+  border-radius: 999px; background: var(--surface); border: 1px solid var(--hairline);
+  color: var(--text-3); font-size: 0.78rem; line-height: 1.3; white-space: nowrap; }
+.chip b { color: var(--text); font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.2rem;
+  color: var(--text-3); font-size: 0.78rem; margin: 0.35rem 0 0.4rem 0; cursor: default; }
+.legend .dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; display: inline-block;
+  margin-right: 0.35rem; opacity: 0.85; }
+.legend .gap { display: inline-block; width: 0.8rem; }
+
+/* ---------------------------------------------------------------- sidebar */
+/* compact header: logo centered, collapse arrow pinned right so it doesn't push the logo */
+[data-testid="stSidebarHeader"] { height: auto; min-height: 0; padding: 0.6rem 1rem 0 1rem;
+  margin-bottom: 0.9rem !important; position: relative; justify-content: center; }
+[data-testid="stSidebarHeader"] > div:first-child { flex: 1; display: flex; justify-content: center; }
+[data-testid="stSidebarCollapseButton"] { position: absolute; right: 0.6rem; top: 0.6rem; }
+/* the logo leaves with the sidebar when it's collapsed */
+[data-testid="stHeaderLogo"] { display: none !important; }
+[data-testid="stLogoSpacer"] { height: 0; }
+[data-testid="stSidebarLogo"], [data-testid="stHeaderLogo"] { height: 2.6rem !important; width: auto !important; }
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding: 0 1rem 1rem 1rem; }
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.6rem; }
+section[data-testid="stSidebar"] p, section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] button { font-size: 0.82rem !important; }
+section[data-testid="stSidebar"] p, section[data-testid="stSidebar"] label { color: var(--text); }
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+  font-size: 0.76rem !important; line-height: 1.4; color: var(--text-2) !important; }
+/* section headings over a hairline, everything left-aligned */
+.side-label { font-size: 0.88rem; color: var(--text); font-weight: 600;
+  margin: 1.1rem 0 0.5rem 0; padding-top: 1rem; border-top: 1px solid var(--hairline); }
+.side-label.first { margin-top: 0; padding-top: 0; border-top: none; }
+/* sidebar buttons: quiet left-aligned rows */
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] {
+  justify-content: flex-start; padding: 0.35rem 0.7rem; min-height: 2.1rem;
+  background-color: rgba(255, 255, 255, 0.02); }
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] > div {
+  justify-content: flex-start; width: 100%; }
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] p {
+  color: #C9D1DD !important; text-align: left; }
+
+/* center the injury-board switch on the row of controls next to it */
+.st-key-inj_board { padding-top: 0.45rem; }
+
+/* sidebar "At a glance": label left, value right, detail underneath */
+.glance { display: flex; flex-direction: column; gap: 0.15rem; }
+.glance .g-row { display: flex; justify-content: space-between; align-items: baseline;
+  gap: 0.6rem; padding-top: 0.45rem; border-top: 1px solid var(--hairline); }
+.glance .g-row:first-child { border-top: none; padding-top: 0; }
+.glance .g-label { color: var(--text-3); font-size: 0.78rem; }
+.glance .g-value { color: var(--text); font-size: 0.8rem; font-weight: 600; text-align: right; }
+.glance .g-sub { color: var(--text-3); font-size: 0.72rem; text-align: right; margin-bottom: 0.1rem; }

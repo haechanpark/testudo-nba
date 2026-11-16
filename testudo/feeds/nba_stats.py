@@ -10,7 +10,7 @@ from datetime import date
 
 import pandas as pd
 
-from config import DATA_DIR, DB_PATH
+from testudo.config import DATA_DIR, DB_PATH
 
 LOG_COLUMNS = [
     "SEASON_YEAR", "PLAYER_ID", "PLAYER_NAME", "TEAM_ABBREVIATION", "GAME_ID",
@@ -130,7 +130,10 @@ def load_positions() -> dict[str, str]:
 def load_game_logs() -> pd.DataFrame:
     try:
         with connect() as con:
-            df = pd.read_sql("SELECT * FROM game_logs", con)
+            # read in pieces: loading 30,000 rows at once briefly needs several times the
+            # table's size in memory
+            parts = list(pd.read_sql("SELECT * FROM game_logs", con, chunksize=4000))
+        df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=LOG_COLUMNS)
     except Exception:
         return pd.DataFrame(columns=LOG_COLUMNS)
     df["NAME_KEY"] = df["PLAYER_NAME"].map(name_key)

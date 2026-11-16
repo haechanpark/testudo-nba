@@ -21,10 +21,10 @@ streamlit run app.py
 Testudo can blend in sportsbook prices (FanDuel, DraftKings, BetMGM, Caesars and others) from The Odds API. This is the most useful input the app has: when PrizePicks' line is stale compared to where the books have moved, that gap is the most reliable kind of edge.
 
 1. Get a free key at the-odds-api.com (500 credits a month; the $30 plan has 20,000).
-2. Paste it in the sidebar under **Sportsbook odds → API key** and click **Save key**. It's stored in `data/odds_api_key.txt`, which is excluded from GitHub.
+2. On **Lines & legs**, open **Load tonight's lines**, click **Add API key** next to Sportsbook odds, paste it and click **Save key**. It's stored in `data/odds_api_key.txt`, which is excluded from GitHub.
 3. After loading PrizePicks lines, pick which stats to price and click **Fetch sportsbook odds**. Each stat costs about 1 credit per game, so 10 games × 5 stats ≈ 50 credits.
 
-How it's used: each book's over/under prices are converted to fair probabilities (the book's margin removed). If a book's line differs from PrizePicks' (for example 26.5 vs. 24.5), the app works out the projection that book's price implies and reads off the probability at the PrizePicks line. The books' consensus is blended with the model: 70% books / 30% model by default (**Trust in sportsbooks** in the Model settings).
+How it's used: each book's over/under prices are converted to fair probabilities (the book's margin removed). If a book's line differs from PrizePicks' (for example 26.5 vs. 24.5), the app works out the projection that book's price implies and reads off the probability at the PrizePicks line. The books' consensus is blended with the model: 70% books / 30% model by default (**Trust in sportsbooks** in the the Settings tab).
 
 Books don't offer every PrizePicks stat. FG attempted, 3-PT attempted and Fantasy Score usually have no sportsbook line, so those legs stay model-only. With **Require sportsbook odds** ticked, they aren't auto-selected.
 
@@ -34,15 +34,19 @@ Testudo reads ESPN's public injury report automatically (once per session, and a
 
 - **Players listed Out or Suspended:** their own legs are skipped. **Day-to-day** players are flagged **GTD** and not auto-selected.
 - **Teammates of a player who's out:** a two-channel model, fit on real absences. See **Injury model** below.
-- **Columns:** **Inj** (GTD flag), **Inj adj** (how much injured teammates moved the projection) and **Teammates out** (who and by how much).
+- **Columns:** **Inj** (GTD flag), **IB** (Injury Burden: how much injured teammates moved the projection; same numbers as the IB chart) and **Teammates out** (who and by how much).
 - **Injuries tab:** every injured player grouped by team, with position, status (Out / GTD), ESPN's estimated return, his last game, and this season's games played and averages (MIN, PTS, REB, AST). Rows are red for out and amber for day-to-day. Each team card has an **Injury Burden (IB)** chart: the teammates whose projections rise most tonight, with a bar each for points, rebounds and assists (hover for the minutes change). ESPN's notes are at the bottom of the card. Filter by status, by team or player, or to just the teams on tonight's board.
 - **Player lookup** includes the injury adjustment too, unless you type in a Minutes value (then you're setting the role yourself).
 - **Overrides** (Lines & legs → Injury overrides) handle late scratches the report doesn't have yet, or players listed out who are actually playing.
-- Turn it off with **Adjust for injured teammates** under Model settings.
+- Turn it off with **Injury Burden** on the **Settings** tab.
 
 Positions come from NBA.com when you click **Update NBA stats**. Until then, the injury report's positions are used for injured players and a stat-based guess for everyone else.
 
 Remember that PrizePicks also knows about injuries announced before it set the line. The adjustment mainly keeps the model from disagreeing with the line for the wrong reason. The real opportunity is news that breaks after lines are posted.
+
+## Matchups tab
+
+One card per game on tonight's board (games that have started are left out): expected pace against the league, the mismatch (gap in the two teams' recent point differentials, and how much starters are trimmed for blowout risk), the defensive matchups that stand out (what each defense allows by position compared with the league), and a chart of the rotation players whose points, rebounds and assists move most from **pace, matchup and blowout risk**. Injuries aren't included there; they're on the Injuries tab. The same factors feed the ratings when **Pace & matchup** is on in the **Settings** tab.
 
 ## Injury model (the math)
 
@@ -79,7 +83,7 @@ Remember that PrizePicks also knows about injuries announced before it set the l
 **Then:**
 - **History:** blend in this season's real with/without results, weight n/(n+10), only for teammates who play 15+ minutes.
 - **No double counting:** adjust only the share of j's baseline games that X played in, counting games on X's team only.
-- **Calibration:** ignore adjustments under 3% of a projection, phase in to 8%, keep 40%. The raw estimate overshot by about 2.5×, just as the first version did.
+- **Calibration (retuned Nov 14):** how much of the estimate is kept depends on how many shots per game the team is missing (the out rotation players' recent field-goal attempts, added up): nothing at 10 or fewer, rising to 45% at 40+. In both seasons' backtests the estimate carried no signal when a low-usage player sat and was right about 40-50% of the way when 30+ shots were out; missing shots predicted this better than missing minutes. Rebound, block and steal parts are kept at 0.35 of that and assists at 0.6, because scoring is what really moves. Adjustments under 3% of a projection are still ignored (phased in to 8%). Average miss on affected player-games, none -> previous -> now: 3.615 -> 3.599 -> 3.589 (2025-26), 3.490 -> 3.465 -> 3.454 (2026-27).
 
 **Validation.** Parameters were fit on 2025-26. Then 2026-27 games were projected using only earlier games (8,796 player-stat rows over 16 days), compared against the previous version:
 
@@ -100,43 +104,62 @@ Overall it ties the previous version. It's better in the situations it was built
    player,stat,line
    Nikola Jokic,Pts+Rebs+Asts,50.5
    ```
-   Stat names must match PrizePicks exactly (see `STAT_MAP` in `config.py`).
+   Stat names must match PrizePicks exactly (see `STAT_MAP` in `testudo/config.py`).
 3. Look over the legs. Untick any affected by news the stats don't know about yet, such as a teammate ruled out or a minutes restriction.
 4. **Lineups.** Compare entry types, pick Power or Flex and the number of picks, and review the lineups. Click **Save these lineups to the Tracker** for the ones you actually play. Lineups already in the Tracker are skipped. If fewer lineups are built than you asked for, the app explains which setting is limiting it.
 5. **History.** Every line rated on the Lines & legs tab is saved automatically, one copy per day (re-loading the board updates a pick rather than duplicating it). Pick a day on the calendar to see every line: green where the model's pick was right, red where it was wrong, grey until the day's games are over and stats are updated. Use the **Count legs rated at or above** slider (default 55%) to choose which legs count: the top shows accuracy for just those legs, how many were correct, the model's average probability for them, and how many legs were counted. Legs below the slider stay in the table, uncolored.
 6. **Tracker** (after games). Results are grouped by game day. To remove a lineup, tick **Delete** next to it and click the button that appears under that day (this is permanent). It also shows overall profit and the calibration table: whether legs the model called 60% actually hit about 60%.
 
-## How the model works (v1)
+## How the model works (v2, retuned Nov 14)
 
-- **Minutes:** recency-weighted average of recent minutes.
-- **Production:** each past game is rescaled to the projected minutes. A recency-weighted mean and spread of those games give the projection. Last season's games count a quarter as much as this season's, so role changes show up quickly.
-- **Trust in the line:** the projection is blended halfway toward the PrizePicks line before computing probabilities. The line already reflects injuries, news and sharp money that this model can't see, so a big gap between model and line is usually a model miss rather than an edge.
-- **Probability:** a negative binomial distribution for low, lumpy stats (threes, blocks, steals, turnovers, etc.), a normal curve for the rest. Whole-number lines account for pushes.
-- **Shrink:** probabilities are then pulled 20% toward 50% because simple models are overconfident. Only lower this once the Tracker shows good calibration over a few hundred legs.
-- **Lineups:** combines your best legs, keeps only positive expected-value combinations, and limits how many lineups any one player appears in (**Max lineups per player**, default 3) and how many legs come from one game.
+The **Quantitative Model** tab in the app has every formula and the test results. In short:
 
-**What the model itself doesn't account for yet:** injuries and teammates sitting, opponent defense, pace, rest/back-to-backs and blowout risk. Sportsbook prices already include all of these, which is why they get most of the weight when available.
+- **Minutes:** recency-weighted average of recent minutes (half-life 3 games; 3 beat 5 in both seasons' backtests).
+- **Production:** each past game is rescaled to the projected minutes; a recency-weighted mean gives the projection. Last season's games count a quarter as much as this season's. It looks at each player's last 60 games by default; change that with **Games used** on the Settings tab (10-120).
+- **Spread (how erratic a player is):** measured from the games as they were actually played, times 1.08. The old spread ignored swings in minutes, so real results varied 25-50% more than the model expected. Count stats keep half of their extra spread beyond a plain Poisson count.
+- **Injured teammates:** see the injury sections above.
+- **Tonight's game:** small multipliers for expected pace, what the opponent allows to the player's position group, and blowout risk for starters (`testudo/engine/matchup.py`). Together capped at 10%; usually under 3%. Needs the opponent, so it applies to fetched boards.
+- **Trust in the line:** the projection is blended 65% of the way toward the average that would make the PrizePicks line an exact 50/50 (for lopsided stats that average sits a little above the line; pulling toward the raw line tilted picks toward Less). Goblin and demon lines are pulled toward the same player's standard line. The line already reflects injuries, news and sharp money that this model can't see, so a big gap between model and line is usually a model miss rather than an edge.
+- **Probability:** a negative binomial distribution for low, lumpy stats (threes, blocks, steals, turnovers, etc.), a normal curve for the rest with a small shift toward "less" (players beat their own average only 46-49% of the time). Whole-number lines account for pushes.
+- **Shrink:** probabilities are then pulled 40% toward 50%.
+- **Lineups:** combines your best legs, keeps only positive expected-value combinations, and limits how many lineups any one player appears in (**Max lineups per player**) and how many legs come from one game.
+
+**How it was tuned.** A walk-forward backtest over 2025-26 and 2026-27 (about 24,500 player-games per stat, every projection made only from earlier games; changes fit on 2025-26 and kept only if they also helped on 2026-27), plus a check on the 1,066 decided standard legs saved in History on Nov 13-14. On those real lines the new version is far less overconfident (96 legs rated 55%+ instead of 330; top rating 63% instead of 81%; log loss 0.696 instead of 0.707, where a coin flip is 0.693), but neither version has shown an edge over the lines yet: picks rated 55%+ hit under 50% on both days. Read **Prob** as a ranking and Model EV as optimistic until History has a few thousand graded legs.
+
+**What the model still doesn't account for:** day-to-day players (only players listed OUT move teammates' projections), rest/back-to-backs, home court, and sportsbook spreads or totals. Sportsbook prices include all of these, which is why they get most of the weight when available.
 
 ## Files
 
-| File | What it does |
-|---|---|
-| `app.py` | Streamlit interface |
-| `config.py` | Payouts, stat definitions, model defaults |
-| `data.py` | NBA.com download (nba_api) and SQLite cache in `data/nba.db` |
-| `lines.py` | PrizePicks board feed and CSV parsing |
-| `injuries.py` | ESPN injury report: fetch, cache, statuses and overrides |
-| `adjust.py` | Teammate-out adjustment (positions, redistribution, history, calibration) |
-| `odds.py` | Sportsbook odds from The Odds API, margin removal |
-| `model.py` | Projections and probabilities |
-| `lineups.py` | Entry expected value and the lineup builder |
-| `tracker.py` | Saving, grading and calibration |
-| `history.py` | Daily copy of every rated line, graded for the History tab |
-| `assets/` | Logo (top-left corner) and browser-tab icon |
-| `.streamlit/config.toml` | Dark theme, accent color and fonts (the previous look is noted at the top) |
+```
+app.py                  the app (run.bat starts this)
+testudo/
+  config.py             payouts, stat definitions, model defaults
+  engine/               the math
+    model.py              projections and probabilities
+    adjust.py             teammate-out adjustment (Injury Burden)
+    matchup.py            pace, opponent matchup and blowout-risk factors
+    lineups.py            entry expected value and the lineup builder
+  feeds/                outside data
+    nba_stats.py          NBA.com box scores (nba_api) and the SQLite cache in data/nba.db
+    prizepicks.py         PrizePicks board feed and CSV parsing
+    odds.py               sportsbook odds from The Odds API, margin removal
+    injuries.py           ESPN injury report: fetch, cache, statuses and overrides
+  store/                what the app saves
+    state.py              the last board, your ticks, controls and settings
+    history.py            daily copy of every rated line, graded for the History tab
+    tracker.py            saved lineups: grading and calibration
+  ui/                   look and feel
+    theme.css             colors, cards, buttons, chips (accent: Roman vermilion)
+    charts.py             Injury Burden and Matchups charts
+    tables.py             one alignment rule for every table
+    math_tab.py           the Quantitative Model tab
+assets/                 logo and browser-tab icon
+data/                   your database and odds key (not in git)
+.streamlit/config.toml  dark theme, accent color and fonts
+```
 
 ## Troubleshooting
 
 - **NBA stats download times out:** NBA.com is slow or rate-limiting. Wait a minute and retry. It works from home internet but often not from cloud servers or some VPNs.
 - **"player not found in game logs":** the PrizePicks name didn't match NBA.com's spelling. Accents and Jr./III are already handled; for anything else, edit the name in your pasted CSV.
-- **Payouts look wrong:** edit them in the sidebar's Payouts box, or permanently in `config.py`.
+- **Payouts look wrong:** edit them under Payouts on the **Settings** tab, or permanently in `testudo/config.py`.

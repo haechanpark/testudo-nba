@@ -26,7 +26,8 @@ CHANNEL 2, USAGE (who takes X's shots and makes his passes):
 
 THEN: blend in this season's real with/without results (weight n / (n + 10)), adjust
 only the share of the player's baseline games that X played in (no double counting),
-and scale by the backtest calibration below.
+and scale by the backtest calibration below: how much is kept depends on how many
+SHOTS the team is missing, and rebounds/assists/defense move less than scoring.
 """
 
 from __future__ import annotations
@@ -36,8 +37,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from config import STAT_MAP
-from data import name_key
+from testudo.config import STAT_MAP
+from testudo.feeds.nba_stats import name_key
 
 BOX = ["MIN", "PTS", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "OREB", "DREB", "REB",
        "AST", "TOV", "STL", "BLK", "PF"]
@@ -55,7 +56,19 @@ MAX_MINUTES = 40.0
 
 # Calibration from the 2026-27 backtest (projections made only from earlier games).
 # See README "Injury model". KEEP scales the final adjustment; RAMP ignores tiny ones.
-RAMP_START, RAMP_FULL, KEEP = 0.03, 0.08, 0.40
+RAMP_START, RAMP_FULL, KEEP = 0.03, 0.08, 0.45
+# How much of the estimate is kept depends on how many shots per game the team is
+# missing (the out players' recent field-goal attempts, added up). In both seasons'
+# backtests the estimate carried no signal when under ~10 shots were missing (a role
+# player out), and was right about 40-50% of the way with 30+ missing (a star, or
+# several rotation players). So nothing is applied below MISSING_START shots, rising to
+# KEEP at MISSING_FULL. Shots predicted this better than minutes missing did.
+MISSING_START, MISSING_FULL = 10.0, 40.0
+MISSING_MIN_MINUTES = 15.0   # only rotation players count toward what's missing
+# Scoring moves the most when teammates sit. The same test showed rebounds barely move
+# on average and assists about half as much, so those parts are scaled down.
+COMPONENT_KEEP = {"REB": 0.35, "OREB": 0.35, "DREB": 0.35, "BLK": 0.35, "STL": 0.35,
+                  "PF": 0.35, "AST": 0.6}
 
 
 def _pos_set(pos):
@@ -66,7 +79,6 @@ def _pos_set(pos):
 @dataclass
 class TeamContext:
     team: str
-    game_ids: list = field(default_factory=list)
     roster: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
@@ -91,18 +103,36 @@ class InjuryAdjuster:
         self.positions = dict(positions or {})
         for k, v in (injury_positions or {}).items():
             self.positions.setdefault(k, v)
-        lg = logs.copy()
-        for c in BOX:
-            if c in lg:
+        # box score columns normally arrive as clean numbers; only copy the table (30,000
+        # rows) when something actually needs fixing
+        dirty = [c for c in BOX if c in logs and (not pd.api.types.is_numeric_dtype(logs[c])
+                                                  or logs[c].isna().any())]
+        lg = logs
+        if dirty:
+            lg = logs.copy()
+            for c in dirty:
                 lg[c] = pd.to_numeric(lg[c], errors="coerce").fillna(0)
         self.all = lg
         self.cur_season = lg["SEASON_YEAR"].max() if not lg.empty else None
         self.cur = lg[lg["SEASON_YEAR"] == self.cur_season]
-        latest = lg.sort_values("GAME_DATE").groupby("NAME_KEY").tail(1)
+        # each player's most recent team (sorting three columns, not the whole table)
+        latest = lg[["NAME_KEY", "GAME_DATE", "TEAM_ABBREVIATION"]].sort_values(
+            "GAME_DATE").drop_duplicates("NAME_KEY", keep="last")
         self.team_of = dict(zip(latest["NAME_KEY"], latest["TEAM_ABBREVIATION"]))
         self.team_of.update({k: v for k, v in (current_teams or {}).items() if v})
         self.games_by_key = {k: set(g) for k, g in lg.groupby("NAME_KEY")["GAME_ID"]}
         self.cur_by_key = {k: g for k, g in self.cur.groupby("NAME_KEY")}
+        # shots each team is missing: every out rotation player's average field-goal
+        # attempts over his last 5 games this season (needs 3+ games, 15+ minutes)
+        self.missing: dict = {}
+        for k in self.out_keys:
+            g = self.cur_by_key.get(k)
+            team = self.team_of.get(k)
+            if g is None or not team:
+                continue
+            g = g[g["MIN"] > 0].sort_values("GAME_DATE").tail(5)
+            if len(g) >= 3 and float(g["MIN"].mean()) >= MISSING_MIN_MINUTES:
+                self.missing[team] = self.missing.get(team, 0.0) + float(g["FGA"].mean())
         # league reference for role z-scores (players with real minutes)
         # every player's career totals for role stats, once (each team reuses them)
         self._prof = lg[lg["MIN"] > 0].groupby("NAME_KEY")[["MIN", "REB", "BLK", "FG3A", "AST"]].sum()
@@ -115,6 +145,9 @@ class InjuryAdjuster:
         self._cache: dict = {}
         self._hist_cache: dict = {}
         self._ov_cache: dict = {}
+        self._ov_val: dict = {}
+        self._season_np: dict = {}
+        self._used_np: dict = {}
 
     # ------------------------------------------------------------ roles
     def _role(self, per36: pd.Series) -> tuple[float, float]:
@@ -155,7 +188,7 @@ class InjuryAdjuster:
         roster["big"] = [roles[k][0] for k in roster.index]
         roster["hand"] = [roles[k][1] for k in roster.index]
         roster["pos"] = [self._pos_label(k, roles[k]) for k in roster.index]
-        ctx = TeamContext(team=team, game_ids=ids, roster=roster)
+        ctx = TeamContext(team=team, roster=roster)
         self._ctx[team] = ctx
         return ctx
 
@@ -241,26 +274,40 @@ class InjuryAdjuster:
     def _history(self, p: str, x: str, stat: str) -> tuple[float, float, int]:
         key = (p, x)
         if key not in self._hist_cache:
-            pl, xl = self.cur_by_key.get(p), self.cur_by_key.get(x)
+            pa, xa = self._season_arrays(p), self._season_arrays(x)
             masks = None
-            if pl is not None and xl is not None:
+            if pa is not None and xa is not None:
                 team = self.team_of.get(x)
-                xg, pg = xl[xl["TEAM_ABBREVIATION"] == team], pl[pl["TEAM_ABBREVIATION"] == team]
-                if not xg.empty and not pg.empty:
-                    pg = pg[(pg["GAME_DATE"] >= xg["GAME_DATE"].min()) & (pg["MIN"] > 0)]
-                    masks = (pg, pg["GAME_ID"].isin(set(xg["GAME_ID"])).to_numpy())
+                xm, pm = xa["team"] == team, pa["team"] == team
+                if xm.any() and pm.any():
+                    sel = pm & (pa["date"] >= min(xa["date"][xm])) & (pa["MIN"] > 0)
+                    x_ids = set(xa["gid"][xm])
+                    played = np.fromiter((g in x_ids for g in pa["gid"][sel]), bool,
+                                         count=int(sel.sum()))
+                    masks = ({c: pa[c][sel] for c in BOX}, played)
             self._hist_cache[key] = masks
         masks = self._hist_cache[key]
         if masks is None:
             return 0.0, 0.0, 0
-        pg, played = masks
+        cols, played = masks
         n = int((~played).sum())
         if n == 0 or int(played.sum()) < 3:
             return 0.0, 0.0, 0
-        vals = sum(pg[c].to_numpy(float) * wt for c, wt in STAT_MAP[stat].items())
-        mins = pg["MIN"].to_numpy(float)
+        vals = sum(cols[c] * wt for c, wt in STAT_MAP[stat].items())
+        mins = cols["MIN"]
         return (float(vals[~played].mean() - vals[played].mean()),
                 float(mins[~played].mean() - mins[played].mean()), n)
+
+    def _season_arrays(self, k: str) -> dict | None:
+        """A player's games this season as plain arrays (built once per player)."""
+        if k not in self._season_np:
+            g = self.cur_by_key.get(k)
+            self._season_np[k] = None if g is None else {
+                "team": g["TEAM_ABBREVIATION"].to_numpy(dtype=object),
+                "date": g["GAME_DATE"].to_numpy(dtype=object),
+                "gid": g["GAME_ID"].to_numpy(dtype=object),
+                **{c: g[c].to_numpy(float) for c in BOX}}
+        return self._season_np[k]
 
     def _overlap(self, p: str, x: str, plogs: pd.DataFrame, x_games: set, weights: np.ndarray,
                  team: str | None) -> float:
@@ -272,15 +319,22 @@ class InjuryAdjuster:
         # they're built once per (player, X) instead of for every stat and weighting
         key = (p, x, team, len(plogs))
         if key not in self._ov_cache:
-            same = (plogs["TEAM_ABBREVIATION"] == team).to_numpy() if team \
-                else np.ones(len(plogs), bool)
-            played = plogs["GAME_ID"].isin(x_games).to_numpy()
+            pk = (p, len(plogs))
+            if pk not in self._used_np:
+                self._used_np[pk] = (plogs["TEAM_ABBREVIATION"].to_numpy(dtype=object),
+                                     plogs["GAME_ID"].to_numpy(dtype=object))
+            teams, gids = self._used_np[pk]
+            same = (teams == team) if team else np.ones(len(plogs), bool)
+            played = np.fromiter((g in x_games for g in gids), bool, count=len(gids))
             self._ov_cache[key] = (same, played)
         same, played = self._ov_cache[key]
-        denom = float((weights * same).sum())
-        if denom == 0:
-            return 0.0
-        return float((weights * played * same).sum() / denom)
+        # a player's weights are the same for every stat, so the answer is reused
+        wkey = key + (weights.tobytes(),)
+        if wkey not in self._ov_val:
+            denom = float((weights * same).sum())
+            self._ov_val[wkey] = 0.0 if denom == 0 else \
+                float((weights * played * same).sum() / denom)
+        return self._ov_val[wkey]
 
     # ------------------------------------------------------------ public
     def adjust(self, player: str, plogs: pd.DataFrame, stat: str,
@@ -298,14 +352,22 @@ class InjuryAdjuster:
             if key not in self._cache:
                 ch = self.channels(ctx, x)
                 prior_s = prior_m = 0.0
+                comp = 1.0
                 if ch is not None and p in ch.index:
-                    prior_s = float(sum(ch.loc[p, c] * wt for c, wt in STAT_MAP[stat].items()))
+                    parts_ = [(float(ch.loc[p, c]) * wt, COMPONENT_KEEP.get(c, 1.0))
+                              for c, wt in STAT_MAP[stat].items()]
+                    prior_s = float(sum(v for v, _ in parts_))
                     prior_m = float(ch.loc[p, "MIN"])
+                    size = sum(abs(v) for v, _ in parts_)
+                    comp = (sum(abs(v) * k_ for v, k_ in parts_) / size) if size > 1e-9 else \
+                        float(np.mean([k_ for _, k_ in parts_]))
+                else:
+                    comp = float(np.mean([COMPONENT_KEEP.get(c, 1.0) for c in STAT_MAP[stat]]))
                 x_min = ctx.roster.loc[x, "pg_MIN"] if x in ctx.roster.index else 0
                 hist_s, hist_m, n = (self._history(p, x, stat) if x_min >= HISTORY_MIN_MINUTES
                                      else (0.0, 0.0, 0))
                 wt = n / (n + HISTORY_K)
-                self._cache[key] = ((1 - wt) * prior_s + wt * hist_s,
+                self._cache[key] = (((1 - wt) * prior_s + wt * hist_s) * comp,
                                     (1 - wt) * prior_m + wt * hist_m)
             d_stat, d_min = self._cache[key]
             xg = self.games_by_key.get(x, set())
@@ -316,10 +378,12 @@ class InjuryAdjuster:
             xpos = ctx.roster.loc[x, "pos"] if x in ctx.roster.index else ""
             parts.append((xname, xpos, ds, dm))
         raw = sum(q[2] for q in parts)
-        factor = KEEP
+        missing = self.missing.get(self.team_of.get(p), 0.0)
+        factor = KEEP * min(max((missing - MISSING_START) / (MISSING_FULL - MISSING_START),
+                                0.0), 1.0)
         if base_mean is not None and RAMP_FULL > RAMP_START:
             rel = abs(raw) / max(abs(base_mean), 1.0)
-            factor = KEEP * min(max((rel - RAMP_START) / (RAMP_FULL - RAMP_START), 0.0), 1.0)
+            factor *= min(max((rel - RAMP_START) / (RAMP_FULL - RAMP_START), 0.0), 1.0)
         for xname, xpos, ds, dm in parts:
             ds, dm = ds * factor, dm * factor
             adj.mean_delta += ds
@@ -332,7 +396,7 @@ class InjuryAdjuster:
 def team_beneficiaries(adjuster: "InjuryAdjuster", logs: pd.DataFrame, settings, team: str,
                        stats=("Points", "Rebounds", "Assists"), top: int = 4) -> list[dict]:
     """Rotation players on a team whose projections rise most with tonight's outs."""
-    from model import player_logs, project  # local import: model imports nothing from here
+    from testudo.engine.model import player_arrays, project  # local import: model imports nothing from here
 
     ctx = adjuster.context(team)
     if ctx.roster.empty:
@@ -341,11 +405,12 @@ def team_beneficiaries(adjuster: "InjuryAdjuster", logs: pd.DataFrame, settings,
     for key, r in ctx.roster.iterrows():
         if key in adjuster.out_keys or r["pg_MIN"] < 8:
             continue
-        pl = player_logs(logs, r["name"])
+        arrays = player_arrays(logs, r["name"], settings.max_games)
+        pl = arrays.df
         rec = {"player": r["name"], "pos": r["pos"], "min_delta": 0.0}
         any_change = False
         for stat in stats:
-            got = project(pl, stat, settings, with_weights=True)
+            got = project(pl, stat, settings, with_weights=True, arrays=arrays)
             if got is None:
                 continue
             proj, used, ws, wm = got

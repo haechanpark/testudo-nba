@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -49,13 +48,21 @@ class Lineup:
 def build_lineups(legs: pd.DataFrame, n_picks: int, payouts: dict[int, float],
                   n_lineups: int = 10, pool_size: int = 30, max_per_player: int = 3,
                   max_per_game: int = 2, min_new_legs: int = 2,
-                  min_ev: float = 1.0) -> tuple[list[Lineup], dict]:
+                  min_ev: float | None = 1.0,
+                  favor_strong: bool = True,
+                  objective: str = "ev") -> tuple[list[Lineup], dict]:
     """Build up to n_lineups positive-EV lineups, best first.
 
     pool_size       how many of the best legs (one per player) to draw from
     max_per_player  the most lineups any one player can appear in
     max_per_game    max legs from the same game (legs in one game are correlated)
     min_new_legs    each lineup must differ from every chosen one by this many legs
+    min_ev          skip lineups whose expected return per $1 is below this
+                    (None = keep the best lineups even below break-even)
+    favor_strong    scale each player's limit by how strong his leg is: the best leg can
+                    appear in max_per_player lineups, the weakest in one, the rest in between
+    objective       "ev": highest expected return first; "paid": highest chance of getting
+                    paid anything first (among lineups that pass min_ev)
 
     Each lineup is the best valid combination of the strongest players who haven't
     hit their limit yet, so usage spreads across the pool as players fill up.
@@ -75,10 +82,13 @@ def build_lineups(legs: pd.DataFrame, n_picks: int, payouts: dict[int, float],
     games = (pool["game_date"].astype(str) + "|" + opp.fillna("").astype(str)).to_numpy()
     game_key = [_game_key(t, g) for t, g in zip(teams, games)]
 
+    caps = leg_caps(probs, max_per_player) if favor_strong else \
+        np.full(len(pool), max_per_player)
+    report["caps"] = dict(zip(pool["player"], caps))
     usage = np.zeros(len(pool), dtype=int)
     chosen: list[tuple] = []
     while len(chosen) < n_lineups:
-        avail = [i for i in range(len(pool)) if usage[i] < max_per_player]
+        avail = [i for i in range(len(pool)) if usage[i] < caps[i]]
         if len(avail) < n_picks:
             report["stopped"] = "players"
             break
@@ -96,10 +106,11 @@ def build_lineups(legs: pd.DataFrame, n_picks: int, payouts: dict[int, float],
                     why = "similar"
                     continue
                 ev, p_paid = entry_ev(probs[list(combo)], payouts)
-                if ev >= min_ev and (best is None or ev > best[0]):
-                    best = (ev, p_paid, combo)
+                score = (p_paid, ev) if objective == "paid" else (ev, p_paid)
+                if (min_ev is None or ev >= min_ev) and (best is None or score > best[0]):
+                    best = (score, ev, p_paid, combo)
             if best:
-                pick = best
+                pick = best[1:]
                 break
             if width >= len(avail):
                 break
@@ -117,23 +128,39 @@ def build_lineups(legs: pd.DataFrame, n_picks: int, payouts: dict[int, float],
     ], report
 
 
+def leg_caps(probs, max_per_player: int) -> np.ndarray:
+    """Lineup limit per leg, scaled by strength: the strongest leg gets max_per_player,
+    the weakest gets 1, the rest in between in proportion to their probability."""
+    probs = np.asarray(probs, dtype=float)
+    if len(probs) == 0 or max_per_player <= 1:
+        return np.ones(len(probs), dtype=int)
+    lo, hi = probs.min(), probs.max()
+    if hi - lo < 1e-9:
+        return np.full(len(probs), max_per_player, dtype=int)
+    w = (probs - lo) / (hi - lo)
+    return np.maximum(1, np.rint(1 + (max_per_player - 1) * w)).astype(int)
+
+
 def shortfall_reason(report: dict, built: int, wanted: int, n_picks: int) -> str:
     """Plain-English reason the builder made fewer lineups than asked."""
     pool, cap = report["pool"], report["cap"]
-    slots, room = wanted * n_picks, pool * cap
+    slots = wanted * n_picks
+    room = int(sum(report.get("caps", {}).values())) or pool * cap
     if report["stopped"] == "pool":
         return f"Only {pool} players selected; a {n_picks}-pick lineup needs {n_picks}."
     if report["stopped"] == "players" or room < slots:
         need = -(-slots // cap)
         return ("Ran out of players under the per-player limit. "
                 f"{wanted} lineups × {n_picks} picks need {slots} player slots, but "
-                f"{pool} players × {cap} lineup{'' if cap == 1 else 's'} each = {room}. Select more legs "
-                f"(about {need} players), raise Max lineups per player, or use fewer picks.")
+                f"your {pool} players have room for {room} (stronger legs can be used more "
+                f"often, weaker ones less). Select more legs (about {need} players), raise Max "
+                "lineups per player, turn off Favor stronger legs, or use fewer picks.")
     if report["stopped"] == "similar":
         return ("The remaining combinations were too similar to lineups already chosen. "
                 "Lower Min different legs, select more legs, or raise Max lineups per player.")
-    return ("The remaining combinations don't have a positive expected return. Your weaker "
-            "legs aren't strong enough for this entry type; try fewer picks or Flex.")
+    return ("The remaining combinations don't reach break-even: the legs aren't rated high "
+            "enough for this entry type. Try Flex or a different size, select stronger legs, "
+            "or tick **Show lineups below break-even** to see the best of them anyway.")
 
 
 def _game_key(team: str, game: str) -> str:

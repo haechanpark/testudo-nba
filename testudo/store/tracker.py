@@ -8,9 +8,9 @@ from datetime import datetime
 
 import pandas as pd
 
-from data import connect, logs_last_updated, name_key
-from lineups import max_payout, payout_label
-from model import stat_values
+from testudo.feeds.nba_stats import connect, logs_last_updated, name_key
+from testudo.engine.lineups import max_payout, payout_label
+from testudo.engine.model import stat_values
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lineups (
@@ -29,6 +29,8 @@ def _init(con):
     cols = {r[1] for r in con.execute("PRAGMA table_info(lineup_legs)")}
     if "p_book" not in cols:   # added with sportsbook odds
         con.execute("ALTER TABLE lineup_legs ADD COLUMN p_book REAL")
+    if "odds_type" not in cols:   # goblin / demon / standard; older rows count as standard
+        con.execute("ALTER TABLE lineup_legs ADD COLUMN odds_type TEXT")
 
 
 def _leg_key(player, stat, line, side, game_date) -> tuple:
@@ -93,12 +95,14 @@ def save_lineups(lineups, entry: str, payouts: dict, stake: float) -> tuple[int,
             lid = cur.lastrowid
             for leg in lu.legs.itertuples(index=False):
                 p_book = getattr(leg, "p_book", None)
+                otype = getattr(leg, "odds_type", None)
                 con.execute(
                     "INSERT INTO lineup_legs (lineup_id, player, team, stat, line, side, "
-                    "prob, game_date, p_book) VALUES (?,?,?,?,?,?,?,?,?)",
+                    "prob, game_date, p_book, odds_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (lid, leg.player, leg.team, leg.stat, float(leg.line), leg.side,
                      float(leg.prob), leg.game_date,
-                     None if p_book is None or pd.isna(p_book) else float(p_book)),
+                     None if p_book is None or pd.isna(p_book) else float(p_book),
+                     otype if isinstance(otype, str) and otype else "standard"),
                 )
     return saved, skipped
 
@@ -132,22 +136,43 @@ def day_complete(day: str, logs: pd.DataFrame, updated: str | None = None) -> bo
     return pd.Timestamp(updated).tz_localize(local) >= over
 
 
+def final_teams(logs: pd.DataFrame, day: str) -> set:
+    """Teams whose game that day is over in the downloaded stats. Box scores carry a
+    win/loss only once a game is final, so a team with a W or L has finished."""
+    rows = logs[(logs["GAME_DATE"] == day) & logs["WL"].notna()] if "WL" in logs else logs.iloc[0:0]
+    return set(rows["TEAM_ABBREVIATION"])
+
+
 def grade_legs(legs: pd.DataFrame, logs: pd.DataFrame) -> pd.DataFrame:
     """Add actual, result ('hit', 'miss', 'push', 'dnp', 'pending').
 
-    A leg with no box score is 'pending' until its day is complete, then 'dnp'."""
+    Each leg is graded as soon as its own game is final, so results fill in game by
+    game as you update stats. A player with no box score counts as didn't play once
+    his team's game is final (or the whole day is over); until then he's 'pending'."""
     legs = legs.copy()
     if legs.empty:
         legs["actual"], legs["result"] = [], []
         return legs
     updated = logs_last_updated()
-    complete = {d: day_complete(d, logs, updated) for d in legs["game_date"].unique()}
+    days = legs["game_date"].unique()
+    complete = {d: day_complete(d, logs, updated) for d in days}
+    finals = {d: final_teams(logs, d) for d in days}
+    # rows of each (player, date), found once instead of scanning the table for every leg
+    wanted = set(days)
+    sub = logs[logs["GAME_DATE"].isin(wanted)]
+    by_game = {k: g for k, g in sub.groupby(["NAME_KEY", "GAME_DATE"], sort=False)}
+    empty = logs.iloc[0:0]
     actuals, results = [], []
     for leg in legs.itertuples(index=False):
-        g = logs[(logs["NAME_KEY"] == name_key(leg.player)) & (logs["GAME_DATE"] == leg.game_date)]
+        g = by_game.get((name_key(leg.player), leg.game_date), empty)
+        if not g.empty and "WL" in g and g["WL"].isna().all() and not complete.get(leg.game_date):
+            actuals.append(None)               # box score from a game still in progress
+            results.append("pending")
+            continue
         if g.empty:
+            team_done = getattr(leg, "team", None) in finals.get(leg.game_date, set())
             actuals.append(None)
-            results.append("dnp" if complete.get(leg.game_date) else "pending")
+            results.append("dnp" if complete.get(leg.game_date) or team_done else "pending")
             continue
         val = float(stat_values(g, leg.stat).iloc[0])
         actuals.append(val)
@@ -225,6 +250,8 @@ def grade_lineups(lineups: pd.DataFrame, graded_legs: pd.DataFrame,
             "profit": (ret - lu.stake) if ret is not None else None,
             "legs": "  ·  ".join(
                 f"{r.player} {r.side} {r.line:g} {r.stat}"
+                + (f" [{r.odds_type}]" if getattr(r, "odds_type", None)
+                   in ("goblin", "demon") else "")
                 + ("" if r.result == "pending" else f" ({r.result})")
                 for r in legs.itertuples()),
         })

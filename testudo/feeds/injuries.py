@@ -14,7 +14,7 @@ from __future__ import annotations
 import pandas as pd
 import requests
 
-from data import connect, name_key
+from testudo.feeds.nba_stats import connect, name_key
 
 URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

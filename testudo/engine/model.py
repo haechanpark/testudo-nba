@@ -26,12 +26,11 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy import optimize
-from scipy import stats as st
+from scipy import special as sp   # only the special functions: scipy.stats costs ~40 MB more
 
-import config
-from config import COUNT_STATS, STAT_MAP
-from data import name_key
+from testudo import config
+from testudo.config import COUNT_STATS, STAT_MAP
+from testudo.feeds.nba_stats import name_key
 
 
 @dataclass
@@ -67,15 +66,15 @@ def stat_values(logs: pd.DataFrame, stat: str) -> pd.Series:
 # hundreds of players; scanning all ~30,000 rows for each one was most of the cost.
 # Each player's finished table is kept too, since the same player is looked up for
 # several stats and again for the injury burden charts.
-_GROUPS: tuple = (None, {}, {})
+_GROUPS: tuple = (None, {}, {}, {})
 
 
 def _player_cache(logs: pd.DataFrame) -> tuple[dict, dict]:
     global _GROUPS
-    ref, rows, frames = _GROUPS
+    ref, rows, frames = _GROUPS[:3]
     if ref is None or ref() is not logs:
         rows, frames = logs.groupby("NAME_KEY", sort=False).indices, {}
-        _GROUPS = (weakref.ref(logs), rows, frames)
+        _GROUPS = (weakref.ref(logs), rows, frames, {})
     return rows, frames
 
 
@@ -88,12 +87,30 @@ def player_logs(logs: pd.DataFrame, player: str) -> pd.DataFrame:
         if idx is None:
             df = logs.iloc[0:0].copy()
         else:
-            df = logs.iloc[np.sort(idx)].copy()
-            df["MIN"] = pd.to_numeric(df["MIN"], errors="coerce").fillna(0)
-            df = df[df["MIN"] > 0]
-            df = df.sort_values("GAME_DATE", ascending=False).reset_index(drop=True)
+            # decide which rows to keep and their order on two narrow columns, then pull
+            # the full rows once (same result as filtering and sorting the wide table)
+            pos = np.sort(idx)
+            mins = pd.to_numeric(logs["MIN"].iloc[pos], errors="coerce").fillna(0).to_numpy()
+            pos, mins = pos[mins > 0], mins[mins > 0]
+            order = logs["GAME_DATE"].iloc[pos].reset_index(drop=True).sort_values(
+                ascending=False).index.to_numpy()
+            df = logs.iloc[pos[order]].reset_index(drop=True)
+            df["MIN"] = mins[order]
         frames[key] = df
     return frames[key].copy()   # a copy, so callers can't change the cached table
+
+
+def player_arrays(logs: pd.DataFrame, player: str, max_games: int | None):
+    """A player's PlayerArrays, kept as long as this logs table is in use, so changing a
+    setting or rating another stat doesn't rebuild them. Read-only: don't modify .df."""
+    key = name_key(player)
+    rows, frames = _player_cache(logs)
+    store = _GROUPS[3]
+    if (key, max_games) not in store:
+        if key not in frames:
+            player_logs(logs, player)
+        store[(key, max_games)] = PlayerArrays(frames[key], max_games)
+    return store[(key, max_games)]
 
 
 def _decay(n: int, half_life: float) -> np.ndarray:
@@ -109,44 +126,105 @@ class Projection:
     count_model: bool
 
 
+class PlayerArrays:
+    """A player's most recent games as plain arrays, built once and shared by every stat
+    projected for him. The minutes projection and the game weights are the same for all
+    of a player's stats, so they're worked out once per settings instead of once per line.
+    """
+
+    def __init__(self, plogs: pd.DataFrame, max_games: int | None = None):
+        self.df = plogs if max_games is None else plogs.head(max_games)
+        self.n = len(self.df)
+        self._cols: dict = {}
+        self._stats: dict = {}
+        self._base: dict = {}
+        self.extra: dict = {}           # scratch space for other modules (e.g. game pace)
+
+    def col(self, name: str) -> np.ndarray:
+        if name not in self._cols:
+            self._cols[name] = _numeric(self.df[name])
+        return self._cols[name]
+
+    def stat(self, stat: str) -> np.ndarray:
+        if stat not in self._stats:
+            total = np.zeros(self.n)
+            for c, w in STAT_MAP[stat].items():
+                total = total + self.col(c) * w
+            self._stats[stat] = total
+        return self._stats[stat]
+
+    def base(self, s: Settings, minutes_override: float | None):
+        """Everything that doesn't depend on the stat, or None if there are too few games."""
+        key = (s.half_life, s.minutes_half_life, s.prev_season_weight, s.min_games,
+               minutes_override)
+        if key not in self._base:
+            if len(self._base) >= 6:          # a few recent settings are plenty
+                self._base.clear()
+            self._base[key] = self._build(s, minutes_override)
+        return self._base[key]
+
+    def _build(self, s: Settings, minutes_override):
+        df = self.df
+        if self.n < s.min_games:
+            return None
+        mins = df["MIN"].to_numpy(float)
+        current = (df["SEASON_YEAR"] == df["SEASON_YEAR"].iloc[0]).to_numpy()
+        season_w = np.where(current, 1.0, s.prev_season_weight)
+        mw = _decay(self.n, s.minutes_half_life) * season_w
+        proj_min = minutes_override or float(np.sum(mw * mins) / np.sum(mw))
+        keep = mins >= 8       # ignore garbage-time cameos
+        if keep.sum() < s.min_games:
+            return None
+        ratio = np.clip(proj_min / mins[keep], 0.6, 1.6)
+        decay = _decay(self.n, s.half_life) * season_w
+        w = decay[keep]
+        n_eff = np.sum(w) ** 2 / np.sum(w ** 2)
+        return {"mw": mw, "proj_min": proj_min, "keep": keep, "ratio": ratio, "w": w,
+                "n_eff": n_eff, "w_full": decay * keep}
+
+
 def project(plogs: pd.DataFrame, stat: str, s: Settings,
-            minutes_override: float | None = None, with_weights: bool = False):
+            minutes_override: float | None = None, with_weights: bool = False,
+            arrays: PlayerArrays | None = None):
     """Projection for one stat. with_weights=True also returns (rows used,
-    production weights, minutes weights) for the injury adjustment."""
-    df = plogs.head(s.max_games)
-    if len(df) < s.min_games:
+    production weights, minutes weights) for the injury adjustment. Pass the player's
+    PlayerArrays (built from plogs.head(s.max_games)) to reuse work across stats."""
+    if arrays is None:
+        arrays = PlayerArrays(plogs, s.max_games)
+    b = arrays.base(s, minutes_override)
+    if b is None:
         return None
-    vals = stat_values(df, stat).to_numpy(float)
-    mins = df["MIN"].to_numpy(float)
-    current = (df["SEASON_YEAR"] == df["SEASON_YEAR"].iloc[0]).to_numpy()
-    season_w = np.where(current, 1.0, s.prev_season_weight)
-
-    mw = _decay(len(df), s.minutes_half_life) * season_w
-    proj_min = minutes_override or float(np.sum(mw * mins) / np.sum(mw))
-
-    # Rescale each game to the projected minutes; ignore garbage-time cameos.
-    keep = mins >= 8
-    if keep.sum() < s.min_games:
-        return None
-    ratio = np.clip(proj_min / mins[keep], 0.6, 1.6)
+    df = arrays.df
+    vals = arrays.stat(stat)
+    mw, proj_min, keep, ratio, w = b["mw"], b["proj_min"], b["keep"], b["ratio"], b["w"]
+    # Rescale each game to the projected minutes.
     scaled = vals[keep] * ratio
-    w = (_decay(len(df), s.half_life) * season_w)[keep]
 
     mean = float(np.sum(w * scaled) / np.sum(w))
-    var = float(np.sum(w * (scaled - mean) ** 2) / np.sum(w))
-    n_eff = np.sum(w) ** 2 / np.sum(w ** 2)
+    count_model = stat in COUNT_STATS
+    if count_model or not config.SPREAD_INFLATION:
+        spread_of, center, infl = scaled, mean, 1.0
+    else:
+        # Bell-curve stats: spread of the games as actually played. Scaling every game to
+        # the same minutes hides how much minutes themselves swing, which made the model
+        # too sure of itself (results varied 20-50% more than it expected).
+        spread_of = vals[keep]
+        center = float(np.sum(w * spread_of) / np.sum(w))
+        infl = config.SPREAD_INFLATION
+    var = float(np.sum(w * (spread_of - center) ** 2) / np.sum(w))
+    n_eff = b["n_eff"]
     var = var * n_eff / max(n_eff - 1, 1)      # unbiased-ish
     var = var + var / n_eff                    # uncertainty in the mean itself
+    var *= infl ** 2
     proj = Projection(
         mean=mean,
         sd=math.sqrt(max(var, 1e-6)),
         minutes=proj_min,
         games=int(len(df)),
-        count_model=stat in COUNT_STATS,
+        count_model=count_model,
     )
     if with_weights:
-        w_full = _decay(len(df), s.half_life) * season_w * keep
-        return proj, df, w_full, mw
+        return proj, df, b["w_full"], mw
     return proj
 
 
@@ -159,42 +237,90 @@ def apply_adjustment(p: Projection, mean_delta: float, min_delta: float) -> Proj
                       count_model=p.count_model)
 
 
+def apply_factor(p: Projection, factor: float) -> Projection:
+    """Scale a projection for pace / matchup / blowout risk; the spread scales with it."""
+    if abs(factor - 1.0) < 1e-9:
+        return p
+    return Projection(mean=max(p.mean * factor, 0.05), sd=p.sd * factor, minutes=p.minutes,
+                      games=p.games, count_model=p.count_model)
+
+
+def _nbinom(k: int, n: float, p: float) -> tuple[float, float]:
+    """Negative binomial (P(X <= k), P(X = k)) with size n and success chance p."""
+    if k < 0:
+        return 0.0, 0.0
+    cdf = float(sp.betainc(n, k + 1, p))
+    log_pmf = (sp.gammaln(n + k) - sp.gammaln(k + 1) - sp.gammaln(n)
+               + n * math.log(p) + k * math.log1p(-p))
+    return cdf, float(math.exp(log_pmf))
+
+
+def _poisson(k: int, mu: float) -> tuple[float, float]:
+    """Poisson (P(X <= k), P(X = k)) with mean mu."""
+    if k < 0:
+        return 0.0, 0.0
+    return float(sp.pdtr(k, mu)), float(math.exp(sp.xlogy(k, mu) - sp.gammaln(k + 1) - mu))
+
+
 def probabilities(p: Projection, line: float) -> tuple[float, float, float]:
     """Return (P(over), P(under), P(push)) for a line."""
     is_whole = float(line).is_integer()
     if p.count_model:
         m, v = max(p.mean, 1e-3), p.sd ** 2
-        if v > m * 1.02:
-            n = m * m / (v - m)
-            dist = st.nbinom(n, m / v)
-        else:
-            dist = st.poisson(m)
+        v = m + (v - m) * config.COUNT_OVERDISPERSION if v > m else v
         k = math.floor(line)
-        p_under_or_eq = float(dist.cdf(k))
-        p_push = float(dist.pmf(k)) if is_whole else 0.0
+        if v > m * 1.02:
+            p_under_or_eq, pmf = _nbinom(k, m * m / (v - m), m / v)
+        else:
+            p_under_or_eq, pmf = _poisson(k, m)
+        p_push = pmf if is_whole else 0.0
         p_over = 1 - p_under_or_eq
         p_under = p_under_or_eq - p_push
     else:
         sd = max(p.sd, 1.0)
+        # lopsided results: the typical game sits a little below the average
+        skew = config.SKEW_SHIFT * min(sd / max(p.mean, 0.3), 1.5)
         if is_whole:
-            lo = st.norm.cdf((line - 0.5 - p.mean) / sd)
-            hi = st.norm.cdf((line + 0.5 - p.mean) / sd)
+            lo = float(sp.ndtr((line - 0.5 - p.mean) / sd + skew))
+            hi = float(sp.ndtr((line + 0.5 - p.mean) / sd + skew))
             p_under, p_push, p_over = lo, hi - lo, 1 - hi
         else:
-            p_under = st.norm.cdf((line - p.mean) / sd)
+            p_under = float(sp.ndtr((line - p.mean) / sd + skew))
             p_push, p_over = 0.0, 1 - p_under
     return float(p_over), float(p_under), float(p_push)
 
 
+def fair_mean(p: Projection, line: float) -> float:
+    """The average at which this player's curve makes the line an exact 50/50.
+    A line is a 50/50 point, not an average: for lopsided stats (most games low, a few
+    big ones) the matching average sits above the line, so that is what we pull toward."""
+    if not p.count_model:
+        # P(under) = Phi((L - m)/sd + skew) = 1/2  ->  m = L + skew * sd (whole lines too,
+        # since the push window is symmetric around L)
+        sd = max(p.sd, 1.0)
+        return line + config.SKEW_SHIFT * min(sd / max(p.mean, 0.3), 1.5) * sd
+    f = lambda m: cond_over(Projection(m, p.sd, p.minutes, p.games, True), line) - 0.5
+    lo, hi = 1e-3, line + 6 * max(p.sd, 1.0) + 2
+    if f(lo) * f(hi) > 0:
+        return lo if f(lo) > 0 else hi
+    from scipy import optimize
+    return optimize.brentq(f, lo, hi, xtol=1e-4)
+
+
 def anchored(p: Projection, line: float, weight: float) -> Projection:
-    """Blend the projection toward the line."""
-    return Projection(mean=(1 - weight) * p.mean + weight * line, sd=p.sd,
+    """Blend the projection toward the average that makes the line a 50/50."""
+    target = fair_mean(p, line)
+    return Projection(mean=(1 - weight) * p.mean + weight * target, sd=p.sd,
                       minutes=p.minutes, games=p.games, count_model=p.count_model)
 
 
-def side_probability(p: Projection, line: float, s: Settings) -> tuple[str, float, float]:
-    """(best side, its probability ignoring pushes, push chance)."""
-    p_over, p_under, p_push = probabilities(anchored(p, line, s.line_weight), line)
+def side_probability(p: Projection, line: float, s: Settings,
+                     anchor_line: float | None = None) -> tuple[str, float, float]:
+    """(best side, its probability ignoring pushes, push chance).
+    anchor_line: the 50/50 line to pull toward. Goblin and demon lines are set off the
+    50/50 point on purpose, so they pass the same player's standard line here."""
+    a = line if anchor_line is None else anchor_line
+    p_over, p_under, p_push = probabilities(anchored(p, a, s.line_weight), line)
     over = shrink(p_over / max(p_over + p_under, 1e-9), s.shrink)
     return ("more", over, p_push) if over >= 0.5 else ("less", 1 - over, p_push)
 
@@ -229,6 +355,7 @@ def implied_mean(base: Projection, line: float, p_over: float) -> float:
     lo, hi = max(1e-3, line - span), line + span
     if f(lo) * f(hi) > 0:
         return lo if f(lo) > 0 else hi
+    from scipy import optimize   # loaded only when sportsbook odds are in use
     return optimize.brentq(f, lo, hi, xtol=1e-3)
 
 
@@ -250,8 +377,8 @@ def market_view(quotes: pd.DataFrame, base: Projection | None, line: float) -> d
             "books": books, "book_proj": mkt}
 
 
-def hit_rate(values: pd.Series, line: float, side: str) -> float | None:
-    if values.empty:
+def hit_rate(values, line: float, side: str) -> float | None:
+    if len(values) == 0:
         return None
     hits = values > line if side == "more" else values < line
     return float(hits.mean())
@@ -270,14 +397,19 @@ def game_date_et(start_time) -> str:
 
 def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
                    quotes: pd.DataFrame | None = None, status: dict | None = None,
-                   adjuster=None) -> pd.DataFrame:
+                   adjuster=None, context=None) -> pd.DataFrame:
     """Score every line. One row per line, with the better side chosen.
     quotes:   vig-free sportsbook quotes (odds.fair_quotes), optional.
     status:   {player_key: 'out' | 'questionable'} from the injury report, optional.
-    adjuster: adjust.InjuryAdjuster for teammates who are out, optional."""
+    adjuster: adjust.InjuryAdjuster for teammates who are out, optional.
+    context:  matchup.GameContext for pace / opponent / blowout risk, optional."""
     status = status or {}
+    std_rows = lines[lines["odds_type"] == "standard"] if "odds_type" in lines else lines.iloc[:0]
+    standard = dict(zip(zip(std_rows["player"], std_rows["stat"]), std_rows["line"]))
     out = []
     cache: dict[str, pd.DataFrame] = {}
+    recent: dict[str, PlayerArrays] = {}     # last max_games games, for projections
+    career: dict[str, PlayerArrays] = {}     # every game, for the hit-rate columns
     by_player = ({k: g for k, g in quotes.groupby(["player_key", "stat"])}
                  if quotes is not None and not quotes.empty else {})
     for row in lines.itertuples(index=False):
@@ -306,7 +438,10 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
         else:
             if not rec["team"]:
                 rec["team"] = pl.iloc[0]["TEAM_ABBREVIATION"]
-            got = project(pl, row.stat, s, with_weights=True)
+            if row.player not in recent:
+                recent[row.player] = player_arrays(logs, row.player, s.max_games)
+            arrays = recent[row.player]
+            got = project(pl, row.stat, s, with_weights=True, arrays=arrays)
             if got is None:
                 rec["note"] = f"fewer than {s.min_games} games"
             else:
@@ -318,6 +453,13 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
                         proj = apply_adjustment(proj, adj.mean_delta, adj.min_delta)
                     rec["inj_adj"] = round(adj.mean_delta, 1) if adj.reasons else None
                     rec["inj_note"] = adj.text
+                if context is not None:
+                    f, why = context.factor(name_key(row.player), rec["team"], rec["opponent"],
+                                            used, w_stat, row.stat, proj.minutes, arrays=arrays)
+                    shift = round(proj.mean * (f - 1), 1)
+                    rec["game_adj"] = shift if why and abs(shift) >= 0.05 else None
+                    rec["game_note"] = why
+                    proj = apply_factor(proj, f)
         mkt = market_view(by_player.get((name_key(row.player), row.stat)), proj, row.line)
 
         if proj is None and mkt is None:
@@ -326,7 +468,9 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
 
         model_over = None
         if proj is not None:
-            m_side, m_prob, p_push = side_probability(proj, row.line, s)
+            m_side, m_prob, p_push = side_probability(
+                proj, row.line, s, standard.get((row.player, row.stat))
+                if row.odds_type != "standard" else None)
             model_over = m_prob if m_side == "more" else 1 - m_prob
             rec.update({
                 "player_id": int(pl.iloc[0]["PLAYER_ID"]),
@@ -352,10 +496,15 @@ def evaluate_lines(lines: pd.DataFrame, logs: pd.DataFrame, s: Settings,
             "books": 0 if mkt is None else mkt["books"],
         })
         if not pl.empty:
-            vals = stat_values(pl, row.stat)
-            rec["hit_l10"] = hit_rate(vals.head(10), row.line, side)
-            rec["hit_season"] = hit_rate(
-                vals[pl["SEASON_YEAR"] == pl.iloc[0]["SEASON_YEAR"]], row.line, side)
+            if row.player not in career:
+                career[row.player] = player_arrays(logs, row.player, None)
+                if "this_season" not in career[row.player].extra:
+                    career[row.player].extra["this_season"] = (
+                        pl["SEASON_YEAR"] == pl.iloc[0]["SEASON_YEAR"]).to_numpy()
+            vals = career[row.player].stat(row.stat)
+            rec["hit_l10"] = hit_rate(vals[:10], row.line, side)
+            rec["hit_season"] = hit_rate(vals[career[row.player].extra["this_season"]],
+                                         row.line, side)
         out.append(rec)
     df = pd.DataFrame(out)
     if "prob" in df.columns:

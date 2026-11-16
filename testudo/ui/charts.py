@@ -12,11 +12,21 @@ import altair as alt
 import pandas as pd
 
 IB_STATS = (("Points", "PTS"), ("Rebounds", "REB"), ("Assists", "AST"))
-IB_COLORS = ["#4DE1FF", "#34F5A0", "#FFC43D"]
+IB_COLORS = ["#FF6B4A", "#34F5A0", "#FFC43D"]
 
 
 def ib_spec(slack: list[dict]) -> dict:
-    """Injury burden (IB) chart: one row per player, a bar per stat.
+    """Injury burden (IB) chart: who absorbs the missing production tonight."""
+    return bars_spec(slack, "Gain", "Minutes", lambda b: f"{b['min_delta']:+.0f} min")
+
+
+def matchup_spec(rows: list[dict]) -> dict:
+    """Matchups chart: how tonight's pace, opponent and blowout risk move each player."""
+    return bars_spec(rows, "Shift", "Why", lambda b: b.get("why", ""))
+
+
+def bars_spec(slack: list[dict], value_title: str, note_title: str, note) -> dict:
+    """One row per player, a bar per stat (points, rebounds, assists).
 
     Bars can go negative (e.g. a passer losing assists when the star he feeds is out).
     Positive labels sit at the end of their bar; negative labels sit just right of the
@@ -25,7 +35,7 @@ def ib_spec(slack: list[dict]) -> dict:
     ib = pd.DataFrame([
         {"player": f"{b['player']} ({b['pos']})", "stat": lbl,
          "gain": round(b.get(k, 0.0), 1),
-         "minutes": f"{b['min_delta']:+.0f} min"}
+         "minutes": note(b)}
         for b in slack for k, lbl in IB_STATS
     ])
     order = [f"{b['player']} ({b['pos']})" for b in slack]
@@ -43,8 +53,8 @@ def ib_spec(slack: list[dict]) -> dict:
 
     tooltip = [alt.Tooltip("player:N", title="Player"),
                alt.Tooltip("stat:N", title="Stat"),
-               alt.Tooltip("gain:Q", title="Gain", format="+.1f"),
-               alt.Tooltip("minutes:N", title="Minutes")]
+               alt.Tooltip("gain:Q", title=value_title, format="+.1f"),
+               alt.Tooltip("minutes:N", title=note_title)]
     enc = dict(
         y=alt.Y("player:N", sort=order, title=None,
                 scale=alt.Scale(domain=order, paddingInner=0.3, paddingOuter=0.1),

@@ -14,8 +14,8 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 
-from config import DATA_DIR
-from data import connect, name_key
+from testudo.config import DATA_DIR
+from testudo.feeds.nba_stats import connect, name_key
 
 BASE = "https://api.the-odds-api.com/v4/sports/basketball_nba"
 KEY_FILE = DATA_DIR / "odds_api_key.txt"
@@ -36,7 +36,9 @@ MARKETS = {
     "Turnovers": "player_turnovers",
 }
 STAT_FOR_MARKET = {v: k for k, v in MARKETS.items()}
-DEFAULT_MARKETS = ["Points", "Rebounds", "Assists", "Pts+Rebs+Asts", "3-PT Made"]
+# three markets keep a nightly fetch to ~25 credits, so the free plan (500/month) lasts
+# most of the month
+DEFAULT_MARKETS = ["Points", "Rebounds", "Assists"]
 
 ODDS_COLUMNS = ["fetched_at", "event_id", "commence_time", "game", "book", "stat",
                 "player", "player_key", "point", "over_price", "under_price"]
@@ -66,7 +68,7 @@ def _get(url: str, params: dict) -> tuple[object, dict]:
     except requests.RequestException as exc:
         raise OddsError(f"Couldn't reach The Odds API: {exc}") from exc
     if r.status_code == 401:
-        raise OddsError("The Odds API rejected the key. Check it in the sidebar.")
+        raise OddsError("The Odds API rejected the key. Check it under Load tonight's lines → API key.")
     if r.status_code == 429:
         raise OddsError("Out of Odds API credits (or too many requests). Credits reset monthly.")
     if r.status_code >= 400:

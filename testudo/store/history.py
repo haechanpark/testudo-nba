@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from data import connect, name_key
-from tracker import day_complete, grade_legs
+from testudo.feeds.nba_stats import connect, name_key
+from testudo.store.tracker import day_complete, grade_legs
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily_legs (
@@ -75,19 +75,17 @@ def saved_days() -> list[str]:
 
 
 def load_day(day: str, logs: pd.DataFrame, grade=grade_legs) -> tuple[pd.DataFrame, bool]:
-    """All saved lines for a day and whether the day is complete.
-    result: hit / miss / push / dnp, or pending for every row until the day is done."""
+    """All saved lines for a day and whether the whole day is complete.
+    result: hit / miss / push / dnp as soon as that leg's game is final, else pending."""
     with connect() as con:
         con.executescript(SCHEMA)
         df = pd.read_sql("SELECT * FROM daily_legs WHERE game_date = ?", con, params=(day,))
     complete = day_complete(day, logs)
     if df.empty:
         return df, complete
+    df = grade(df, logs)
     if complete:
-        df = grade(df, logs)
         df["result"] = df["result"].replace("pending", "dnp")  # no box score = didn't play
-    else:
-        df["actual"], df["result"] = None, "pending"
     return df.sort_values("prob", ascending=False).reset_index(drop=True), complete
 
 

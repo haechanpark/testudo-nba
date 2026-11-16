@@ -11,14 +11,14 @@
 
 [theme]
 base = "dark"
-primaryColor = "#4DE1FF"
+primaryColor = "#FF6B4A"   # Roman vermilion (earlier: #B794FF orchid, #4DE1FF cyan)
 backgroundColor = "#090B10"
 secondaryBackgroundColor = "#12161E"
 textColor = "#F5F7FA"
 borderColor = "#232A35"
 dataframeBorderColor = "#1C222C"
 dataframeHeaderBackgroundColor = "#0E1218"
-linkColor = "#4DE1FF"
+linkColor = "#FF6B4A"
 baseRadius = "0.6rem"
 showSidebarBorder = true
 font = "Geist:https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap, sans-serif"

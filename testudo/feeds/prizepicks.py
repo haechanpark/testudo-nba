@@ -12,7 +12,7 @@ import io
 import pandas as pd
 import requests
 
-from config import STAT_MAP
+from testudo.config import STAT_MAP
 
 NBA_LEAGUE_ID = 7
 FEED_URLS = [

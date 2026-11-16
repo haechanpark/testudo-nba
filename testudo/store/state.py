@@ -15,7 +15,7 @@ import json
 
 import pandas as pd
 
-from data import connect
+from testudo.feeds.nba_stats import connect
 
 SCHEMA = "CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)"
 
