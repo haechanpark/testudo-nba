@@ -6,3 +6,4 @@ altair>=5
 requests>=2.31
 nba_api>=1.10
 tzdata
+pywebview>=6; sys_platform == "win32"

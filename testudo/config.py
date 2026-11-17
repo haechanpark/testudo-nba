@@ -81,4 +81,8 @@ LINE_WEIGHT = 0.65        # blend the projection 65% of the way toward the Prize
 SHRINK = 0.40             # then pull probabilities 40% back toward 50%
 # (Both raised after the first two days of real lines, where picks rated 55%+ hit under
 # 50%: the line knows more than the model. Revisit once History has a few thousand legs.)
+# Changes whenever the model's math changes (not its settings); saved with History picks
+# so tuning can tell versions apart.
+MODEL_VERSION = "2026-11-15: line anchored to its 50/50 average"
+
 BOOK_WEIGHT = 0.70        # when sportsbook odds exist: 70% books, 30% model

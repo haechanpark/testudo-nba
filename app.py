@@ -592,10 +592,13 @@ with tab_legs:
 
         # keep one copy of every rated line per day for the History tab
         if not rated.empty:
-            sig = int(pd.util.hash_pandas_object(
-                rated[["player", "stat", "line", "side", "prob"]], index=False).sum())
+            used = {**dataclasses.asdict(s), "injury_burden": use_inj_adj,
+                    "pace_matchup": use_game_adj, "model": config.MODEL_VERSION}
+            sig = (int(pd.util.hash_pandas_object(
+                rated[["player", "stat", "line", "side", "prob"]], index=False).sum()),
+                history.settings_id(used))
             if st.session_state.get("snapshot_sig") != sig:
-                history.save_snapshot(rated)
+                history.save_snapshot(rated, used)
                 st.session_state.snapshot_sig = sig
 
         if rated.empty and use_lines.empty and n_started:

@@ -128,6 +128,12 @@ The **Quantitative Model** tab in the app has every formula and the test results
 
 **What the model still doesn't account for:** day-to-day players (only players listed OUT move teammates' projections), rest/back-to-backs, home court, and sportsbook spreads or totals. Sportsbook prices include all of these, which is why they get most of the weight when available.
 
+## Desktop app
+
+Double-click **Testudo** (the shortcut in the project folder) to open Testudo in its own window, with no browser, tabs or console. To pin it, drag it to the taskbar, or copy it to your desktop. It uses Windows' built-in WebView2, the engine inside Edge, and closing the window stops the app. `run.bat` still opens the app in your browser as before, and it's the one to use if something goes wrong, since it shows any errors.
+
+The shortcut holds the full paths to this folder and to Python. If you move either, rebuild it with `.venv\Scripts\python launcher\make_shortcuts.py`.
+
 ## Files
 
 ```
@@ -153,7 +159,9 @@ testudo/
     charts.py             Injury Burden and Matchups charts
     tables.py             one alignment rule for every table
     math_tab.py           the Quantitative Model tab
-assets/                 logo and browser-tab icon
+assets/                 logo, browser-tab icon and the app icon (testudo-app.ico)
+Testudo.lnk             the desktop-app shortcut (double-click or pin it)
+launcher/               the desktop app: desktop.py (the window), make_shortcuts.py (rebuilds the shortcut)
 data/                   your database and odds key (not in git)
 .streamlit/config.toml  dark theme, accent color and fonts
 ```
